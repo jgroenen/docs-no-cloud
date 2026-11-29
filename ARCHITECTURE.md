@@ -1,13 +1,13 @@
 # Docs P2P - Architecture
 
 ## Overview
-Docs P2P is a collaborative text editor without accounts or a central server. Peers find each other via Nostr, sync live over WebRTC, and keep an encrypted backup of the document on Nostr relays. The whole site is static and hosted on GitHub Pages.
+Docs P2P is a collaborative text editor without accounts or a central server. Peers find each other via Nostr, sync live over WebRTC, and can store an encrypted copy of the document on Nostr relays when the user explicitly chooses to. The whole site is static and hosted on GitHub Pages.
 
 ```
             Nostr relays (only see random tags + ciphertext)
           ┌──────────────────────────────────────────────┐
           │ presence (ephemeral)   signaling (ephemeral) │
-          │ snapshot (replaceable, encrypted Yjs state)  │
+          │ snapshot (only on explicit save, encrypted)  │
           └───────▲──────────────────────────────▲───────┘
                   │                              │
 ┌─────────────────┴──┐   WebRTC DataChannel  ┌───┴────────────────┐
@@ -67,16 +67,17 @@ Ciphertext format: `base64(version | iv(12) | AES-GCM ciphertext+tag)`. The AAD 
 3. On a valid presence event, the peer with the lower pubkey creates the offer. The higher peer answers a `join` with an immediate `here`.
 4. Signaling is non-trickle: the client waits for ICE gathering, then sends one full SDP per direction. The SDP holds the DTLS fingerprint and is authenticated with the room key, so a relay cannot man-in-the-middle the DataChannel.
 5. When the DataChannel opens, both sides send `Y.encodeStateAsUpdate(doc)`. After that, every update goes to every peer except the one it came from.
-   Binary messages are Yjs updates. Text messages are JSON: `{type: 'cursor', offset}` is the caret as a text offset in the rendered editor, or `null` when the caret is not in the editor or the sender is in the Markdown view. Clients ignore message types they do not know.
+   Binary messages are Yjs updates. Text messages are JSON: `{type: 'cursor', offset}` is the caret as a text offset in the rendered editor, or `null` when the caret is not in the editor or the sender is in the Markdown view. `{type: 'profile', name}` is the display name, sent on open and on change. Names never go into the Yjs document (so not into the snapshot on Nostr). Each browser keeps its own name in localStorage. Clients ignore message types they do not know.
 6. On `failed`, `disconnected` or `closed`, the peer is dropped. The next presence event reconnects it.
 
-## Snapshots (encrypted backup)
+## Snapshots (explicit save to Nostr)
 
-- **Writer.** One peer writes the backup: the one with the lowest pubkey among the connected peers.
-- **When.** At most 20 s after a change, and immediately when the tab is hidden.
-- **Merge before publish.** The writer first fetches the current snapshot and merges it. Because the content is CRDT state, two snapshots published at the same time never lose data. Loading applies every version found.
-- **Size limit.** Snapshots larger than 60 000 characters are skipped, because relays commonly cap events at around 64 KB. Text compresses well: 70 KB of Yjs state became 452 characters.
-- **Persistence.** Relays guarantee nothing. The local copy (IndexedDB and Save) stays the primary storage.
+Nothing is stored on Nostr automatically. A snapshot exists only after someone chooses **Opslaan → Op Nostr**.
+
+- **Saving.** Asks for confirmation, then fetches the current snapshot and merges it with the open document in a temporary `Y.Doc`. Because the content is CRDT state, nobody overwrites what someone else saved earlier. The open document itself does not change.
+- **Loading.** Never through **Openen**: that opens only files. Every time the link is opened, the client fetches the snapshot in parallel with peer discovery and applies it as a Yjs update. No "which is newer" check is needed. Yjs state contains the changes themselves, including deletions, so merging always gives the union. An older snapshot adds nothing and does not bring deleted text back. A newer one adds exactly what is missing. Several peers fetching at once is harmless: it is the same update. The cost is one read request per open. Relays see when the document is opened, not what is in it.
+- **Size limit.** Snapshots larger than 60 000 characters are refused, because relays commonly cap events at around 64 KB. Text compresses well: 70 KB of Yjs state became 452 characters.
+- **Persistence.** Relays guarantee nothing. The local copy (IndexedDB and Save as file) stays the primary storage.
 
 ## Editor
 
@@ -93,7 +94,7 @@ Ciphertext format: `base64(version | iv(12) | AES-GCM ciphertext+tag)`. The AAD 
 
 **Not protected / known limits:**
 - **Anyone with the link has full read and write access.** Access cannot be revoked; the only way is to move to a new link.
-- **No forward secrecy.** If a link leaks, any snapshot still on a relay can be decrypted.
+- **No forward secrecy.** If a link leaks, any snapshot still on a relay can be decrypted. That only applies to documents someone explicitly saved to Nostr.
 - **Metadata stays visible.** Relays see room tags, timing, event sizes and session pubkeys. STUN servers (Google) and peers see IP addresses.
 - **Shared origin.** On `<user>.github.io`, all of that user's Pages sites share one origin and can read this app's IndexedDB. A custom domain avoids that. Database names are derived values, not the secret.
 - **No clickjacking protection.** `frame-ancestors` cannot be set through a `<meta>` CSP, and GitHub Pages does not allow custom headers.

@@ -2,8 +2,8 @@
 // Docs P2P: lokaal-eerst, peer-to-peer samenwerken
 //
 //  - Yjs (CRDT) voor het document, IndexedDB voor de lokale kopie
-//  - Nostr alleen voor: elkaar vinden (presence), WebRTC-signaling, en een
-//    versleutelde back-up van het document (snapshot)
+//  - Nostr alleen voor: elkaar vinden (presence), WebRTC-signaling, en (alleen
+//    als je daar expliciet voor kiest) een versleutelde kopie van het document
 //  - WebRTC DataChannels voor de live synchronisatie
 //
 // Alles wat over Nostr gaat is versleuteld met sleutels die uit het #hash-deel
@@ -37,7 +37,6 @@ const TOPIC_EPOCH_MS = 60 * 60 * 1000; // presence-tag wisselt elk uur
 const MAX_EVENT_AGE_S = 120; // oudere presence/signals negeren
 const PEER_CONNECT_TIMEOUT_MS = 30_000;
 const ICE_GATHER_TIMEOUT_MS = 3_000;
-const SNAPSHOT_DELAY_MS = 20_000; // back-up uiterlijk 20 s na een wijziging
 const SNAPSHOT_MAX_CHARS = 60_000; // veel relays weigeren events boven ~64 KB
 const SNAPSHOT_QUERY_WAIT_MS = 4_000;
 
@@ -77,10 +76,6 @@ const seenEvents = new Set();
 /** pubkey -> { pc, dc, connected, initiator } */
 const peers = new Map();
 
-let snapshotDirty = false;
-let snapshotTimer = null;
-let snapshotBusy = false;
-let snapshotTooBigWarned = false;
 
 // DOM
 const editorEl = document.getElementById('editor');
@@ -125,11 +120,106 @@ function showToast(message, duration = 3000) {
 
 const PEER_COLORS = ['#e91e63', '#9c27b0', '#3f51b5', '#009688', '#ff5722', '#795548'];
 
-/** Vaste kleur per peer, zodat avatar en cursor bij elkaar passen. */
-function colorFor(pk) {
+function colorIndex(pk) {
   let h = 0;
   for (let i = 0; i < 8; i++) h = (h * 31 + pk.charCodeAt(i)) >>> 0;
-  return PEER_COLORS[h % PEER_COLORS.length];
+  return h % PEER_COLORS.length;
+}
+
+/** Vaste kleur per peer, zodat avatar en cursor bij elkaar passen. Een peer krijgt nooit jouw kleur. */
+function colorFor(pk) {
+  let i = colorIndex(pk);
+  if (pk !== pubkey && i === colorIndex(pubkey)) i = (i + 1) % PEER_COLORS.length;
+  return PEER_COLORS[i];
+}
+
+// ----------------------------------------------------------------------------
+// Namen
+//
+// Alleen over de DataChannels naar wie er nu is (zoals Yjs-awareness), niet in
+// het document en dus ook niet in de back-up op Nostr. Je eigen naam staat in
+// localStorage van deze browser.
+// ----------------------------------------------------------------------------
+
+const NAME_STORAGE_KEY = 'docs-p2p-name';
+const NAME_MAX_LENGTH = 30;
+
+/** pubkey -> naam */
+const remoteNames = new Map();
+let myName = loadName();
+
+function cleanName(s) {
+  return typeof s === 'string' ? s.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, NAME_MAX_LENGTH) : '';
+}
+
+function loadName() {
+  try {
+    return cleanName(localStorage.getItem(NAME_STORAGE_KEY) || '');
+  } catch {
+    return '';
+  }
+}
+
+function saveName(name) {
+  try {
+    if (name) localStorage.setItem(NAME_STORAGE_KEY, name);
+    else localStorage.removeItem(NAME_STORAGE_KEY);
+  } catch {
+    /* privévenster e.d.: dan alleen voor deze sessie */
+  }
+}
+
+function nameOf(pk) {
+  return pk === pubkey ? myName : remoteNames.get(pk) || '';
+}
+
+function initialsOf(pk) {
+  const name = nameOf(pk);
+  if (!name) return pk.slice(0, 2).toUpperCase();
+  const words = name.split(/\s+/).map((w) => [...w]); // [...w]: emoji niet doorknippen
+  const letters = words.length > 1 ? [words[0][0], words[words.length - 1][0]] : words[0].slice(0, 2);
+  return letters.join('').toUpperCase();
+}
+
+function profileMessage() {
+  return JSON.stringify({ type: 'profile', name: myName });
+}
+
+function sendToAllText(message) {
+  peers.forEach((peer) => {
+    if (peer.dc?.readyState !== 'open') return;
+    try {
+      peer.dc.send(message);
+    } catch {
+      /* verbinding valt net weg */
+    }
+  });
+}
+
+function editMyName() {
+  const input = window.prompt('Je naam (alleen zichtbaar voor wie nu meedoet, niet opgeslagen in het document):', myName);
+  if (input === null) return;
+  myName = cleanName(input);
+  saveName(myName);
+  sendToAllText(profileMessage());
+  updateStatus();
+  scheduleCursorDraw();
+}
+
+function makeAvatar(pk, isSelf) {
+  const avatar = document.createElement(isSelf ? 'button' : 'div');
+  avatar.className = isSelf ? 'peer-avatar self' : 'peer-avatar';
+  avatar.style.background = colorFor(pk);
+  avatar.textContent = initialsOf(pk);
+  const name = nameOf(pk);
+  if (isSelf) {
+    avatar.type = 'button';
+    avatar.title = name ? `Jij (${name}). Klik om je naam te wijzigen.` : 'Jij. Klik om je naam in te stellen.';
+    avatar.addEventListener('click', editMyName);
+  } else {
+    avatar.title = name || `Peer ${pk.slice(0, 2).toUpperCase()}`;
+  }
+  return avatar;
 }
 
 function connectedPeers() {
@@ -147,13 +237,9 @@ function updateStatus() {
   }
 
   peersAvatars.replaceChildren();
-  connected.forEach((pk) => {
-    const avatar = document.createElement('div');
-    avatar.className = 'peer-avatar';
-    avatar.style.background = colorFor(pk);
-    avatar.textContent = pk.slice(0, 2).toUpperCase();
-    peersAvatars.appendChild(avatar);
-  });
+  if (!pubkey) return;
+  peersAvatars.appendChild(makeAvatar(pubkey, true));
+  connected.forEach((pk) => peersAvatars.appendChild(makeAvatar(pk, false)));
 }
 
 function escapeHtml(s) {
@@ -274,10 +360,7 @@ function scheduleCursorSend() {
     const offset = localCursor();
     if (offset === lastSentCursor) return;
     lastSentCursor = offset;
-    const message = cursorMessage();
-    peers.forEach((peer) => {
-      if (peer.dc?.readyState === 'open') peer.dc.send(message);
-    });
+    sendToAllText(cursorMessage());
   }, 50);
 }
 
@@ -288,10 +371,17 @@ function handleTextMessage(remote, data) {
   } catch {
     return;
   }
-  if (msg?.type !== 'cursor') return;
-  if (Number.isInteger(msg.offset) && msg.offset >= 0) remoteCursors.set(remote, msg.offset);
-  else remoteCursors.delete(remote);
-  scheduleCursorDraw();
+  if (msg?.type === 'cursor') {
+    if (Number.isInteger(msg.offset) && msg.offset >= 0) remoteCursors.set(remote, msg.offset);
+    else remoteCursors.delete(remote);
+    scheduleCursorDraw();
+  } else if (msg?.type === 'profile') {
+    const name = cleanName(msg.name);
+    if (name) remoteNames.set(remote, name);
+    else remoteNames.delete(remote);
+    updateStatus();
+    scheduleCursorDraw();
+  }
 }
 
 /** Schermrechthoek van de positie op `offset` tekens in de editor. */
@@ -348,7 +438,7 @@ function drawCursors() {
     const label = document.createElement('span');
     label.className = 'remote-cursor-label';
     label.style.background = color;
-    label.textContent = pk.slice(0, 2).toUpperCase();
+    label.textContent = nameOf(pk) || initialsOf(pk); // textContent: een naam kan geen HTML injecteren
     cursor.appendChild(label);
     cursorsEl.appendChild(cursor);
   });
@@ -660,9 +750,9 @@ function downloadAsMarkdown() {
   showToast('Document gedownload als Markdown!');
 }
 
-function showDownloadMenu() {
+function showMenu(anchor, items) {
   document.querySelector('.menu')?.remove();
-  const rect = downloadBtn.getBoundingClientRect();
+  const rect = anchor.getBoundingClientRect();
   const menu = document.createElement('div');
   menu.className = 'menu';
   menu.style.top = `${rect.bottom + 5}px`;
@@ -676,10 +766,7 @@ function showDownloadMenu() {
     if (!menu.contains(e.target)) close();
   };
 
-  for (const [label, action] of [
-    ['📄 HTML bestand', downloadAsHtml],
-    ['📝 Markdown bestand', downloadAsMarkdown],
-  ]) {
+  for (const [label, action] of items) {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.textContent = label;
@@ -731,7 +818,13 @@ shareBtn.addEventListener('click', async () => {
 });
 
 openBtn.addEventListener('click', openFile);
-downloadBtn.addEventListener('click', showDownloadMenu);
+downloadBtn.addEventListener('click', () =>
+  showMenu(downloadBtn, [
+    ['📄 HTML bestand', downloadAsHtml],
+    ['📝 Markdown bestand', downloadAsMarkdown],
+    ['🔐 Op Nostr (versleuteld)', saveToNostr],
+  ]),
+);
 
 newDocBtn.addEventListener('click', () => {
   window.location.hash = room.newRoomId(); // hashchange -> reload
@@ -875,6 +968,7 @@ function closePeer(remote) {
   if (!peer) return;
   peers.delete(remote);
   remoteCursors.delete(remote);
+  remoteNames.delete(remote);
   scheduleCursorDraw();
   try {
     peer.dc?.close();
@@ -927,6 +1021,7 @@ function setupDataChannel(remote, peer, dc) {
     showToast('P2P verbinding actief!');
     sendToPeer(remote, peer, Y.encodeStateAsUpdate(doc));
     try {
+      dc.send(profileMessage());
       dc.send(cursorMessage());
     } catch {
       /* niet erg */
@@ -1013,18 +1108,22 @@ async function handleSignal(event) {
 }
 
 // ----------------------------------------------------------------------------
-// Versleutelde back-up (snapshot) op Nostr
+// Nostr-kopie: opslaan alleen als je daar expliciet voor kiest; ophalen
+// alleen bij het openen van de link als er niemand anders online is.
 //
-// Inhoud: AES-GCM(snapshot-key, gzip(Y.encodeStateAsUpdate(doc)))
+// Inhoud: AES-GCM(snapshot-key, gzip(Y.encodeStateAsUpdate(...)))
 // Event : kind 30078, d = snapshot-tag, ondertekend met een uit de URL
 //         afgeleide sleutel. Alle deelnemers schrijven dus als dezelfde pubkey
 //         en de relay bewaart alleen de nieuwste versie.
-// Omdat het een Yjs-state is, gaan snapshots nooit verloren door
-// "last write wins": vóór het publiceren halen we de huidige snapshot op en
-// voegen we hem samen. Bij het laden passen we alle gevonden versies toe.
+// Bij opslaan voegen we de versie die er al staat samen met de onze (in een
+// tijdelijke Y.Doc, het open document verandert niet). Zo overschrijft niemand
+// wat een ander eerder opsloeg.
 // ----------------------------------------------------------------------------
 
-async function fetchSnapshots() {
+let nostrBusy = false;
+
+/** Haalt alle gevonden versies op en voegt ze samen in een losse Y.Doc. */
+async function fetchSnapshot() {
   const events = await pool.querySync(
     NOSTR_RELAYS,
     { kinds: [KIND_SNAPSHOT], authors: [snapshotPubkey], '#d': [keys.snapshotTag] },
@@ -1038,64 +1137,71 @@ async function fetchSnapshots() {
       Y.applyUpdate(merged, update);
       found++;
     } catch (e) {
-      console.warn('[Snapshot] kon versie niet openen', e);
+      console.warn('[Nostr] kon opgeslagen versie niet openen', e);
     }
   }
-  if (found) Y.applyUpdate(doc, Y.encodeStateAsUpdate(merged), 'snapshot');
-  return { found, stateVector: Y.encodeStateVector(merged) };
+  return { merged, found };
 }
 
-/** Heeft ons document wijzigingen die nog niet in de snapshot zitten? */
-function isAheadOf(stateVector) {
-  const theirs = Y.decodeStateVector(stateVector);
-  for (const [client, clock] of Y.decodeStateVector(Y.encodeStateVector(doc))) {
-    if (clock > (theirs.get(client) || 0)) return true;
-  }
-  return false;
-}
+async function saveToNostr() {
+  if (nostrBusy || !pool) return;
+  const ok = window.confirm(
+    'Er komt een versleutelde kopie van dit document op openbare Nostr-relays.\n\n' +
+      'Iedereen met de link kan die kopie later openen. Verwijderen kan niet gegarandeerd.\n\nDoorgaan?',
+  );
+  if (!ok) return;
 
-/** Maar één peer schrijft de back-up: de laagste pubkey onder de verbonden peers. */
-function isSnapshotWriter() {
-  return connectedPeers().every((pk) => pubkey < pk);
-}
-
-function markSnapshotDirty() {
-  snapshotDirty = true;
-  if (!snapshotTimer) snapshotTimer = setTimeout(publishSnapshot, SNAPSHOT_DELAY_MS);
-}
-
-async function publishSnapshot() {
-  snapshotTimer = null;
-  if (!snapshotDirty || snapshotBusy) return;
-  if (!isSnapshotWriter()) {
-    snapshotDirty = false; // een andere peer doet het
-    return;
-  }
-
-  snapshotBusy = true;
-  snapshotDirty = false;
+  nostrBusy = true;
+  showToast('Opslaan op Nostr...', 10_000);
   try {
-    await fetchSnapshots(); // eerst samenvoegen met wat er al staat
-
-    const content = await room.sealSnapshot(keys.snapshotKey, Y.encodeStateAsUpdate(doc), `snapshot|${keys.snapshotTag}`);
+    const { merged } = await fetchSnapshot();
+    Y.applyUpdate(merged, Y.encodeStateAsUpdate(doc));
+    const content = await room.sealSnapshot(keys.snapshotKey, Y.encodeStateAsUpdate(merged), `snapshot|${keys.snapshotTag}`);
+    merged.destroy();
     if (content.length > SNAPSHOT_MAX_CHARS) {
-      if (!snapshotTooBigWarned) showToast('Document is te groot voor een back-up op Nostr; alleen lokaal opgeslagen.', 5000);
-      snapshotTooBigWarned = true;
+      showToast('Document is te groot om op Nostr op te slaan. Sla het op als bestand.', 5000);
       return;
     }
-
     const event = finalizeEvent(
       { kind: KIND_SNAPSHOT, created_at: nowS(), tags: [['d', keys.snapshotTag]], content },
       snapshotSecretKey,
     );
-    const ok = await publish(event);
-    console.log(`[Snapshot] ${content.length} tekens naar ${ok}/${NOSTR_RELAYS.length} relays`);
-    if (!ok) markSnapshotDirty(); // later opnieuw proberen
+    const relays = await publish(event);
+    console.log(`[Nostr] ${content.length} tekens opgeslagen op ${relays}/${NOSTR_RELAYS.length} relays`);
+    showToast(relays ? `Versleuteld opgeslagen op Nostr (${relays}/${NOSTR_RELAYS.length} relays)` : 'Opslaan op Nostr mislukt: geen relay bereikbaar', 4000);
   } catch (e) {
-    console.warn('[Snapshot] publiceren mislukt', e);
-    markSnapshotDirty();
+    console.warn('[Nostr] opslaan mislukt', e);
+    showToast('Opslaan op Nostr mislukt');
   } finally {
-    snapshotBusy = false;
+    nostrBusy = false;
+  }
+}
+
+/**
+ * Bij het openen van de link altijd de versie ophalen die ooit expliciet op
+ * Nostr is opgeslagen, en samenvoegen. Geen "wat is nieuwer"-check nodig: een
+ * Yjs-state bevat de wijzigingen zelf (ook verwijderingen), dus samenvoegen
+ * geeft altijd de vereniging. Is de Nostr-versie ouder dan wat we lokaal of van
+ * peers hebben, dan verandert er niets; is hij nieuwer, dan komt precies het
+ * ontbrekende erbij. Meerdere peers die tegelijk ophalen: zelfde update, geen
+ * probleem.
+ */
+async function loadFromNostr() {
+  nostrBusy = true;
+  try {
+    const { merged, found } = await fetchSnapshot();
+    if (found) {
+      const before = yText.toString();
+      Y.applyUpdate(doc, Y.encodeStateAsUpdate(merged), 'snapshot');
+      if (yText.toString() !== before) {
+        showToast(before ? 'Aangevuld met wijzigingen uit de versie op Nostr' : 'Document geopend vanaf Nostr', 4000);
+      }
+    }
+    merged.destroy();
+  } catch (e) {
+    console.warn('[Nostr] ophalen mislukt', e);
+  } finally {
+    nostrBusy = false;
   }
 }
 
@@ -1157,15 +1263,13 @@ async function init() {
   viewToggle.disabled = false;
   editorEl.focus();
 
-  doc.on('update', (update, origin) => {
-    broadcastUpdate(update, origin);
-    if (origin === 'local' || peers.has(origin)) markSnapshotDirty();
-  });
+  doc.on('update', broadcastUpdate);
 
   // Nostr
   pool = new SimplePool();
   secretKey = generateSecretKey();
   pubkey = getPublicKey(secretKey);
+  updateStatus(); // eigen avatar meteen tonen
   snapshotSecretKey = keys.snapshotSecretKey;
   snapshotPubkey = getPublicKey(snapshotSecretKey);
   console.log(`[Nostr] sessie-identiteit ${short(pubkey)}`);
@@ -1174,27 +1278,12 @@ async function init() {
   await refreshTopics();
   await announcePresence('join');
   presenceTimer = setInterval(() => announcePresence('here'), PRESENCE_INTERVAL_MS);
-
-  // Back-up ophalen (parallel met het zoeken naar peers)
-  try {
-    const before = yText.length;
-    const { found, stateVector } = await fetchSnapshots();
-    if (found && before === 0 && yText.length > 0) showToast('Document hersteld uit versleutelde back-up');
-    if (isAheadOf(stateVector)) markSnapshotDirty();
-  } catch (e) {
-    console.warn('[Snapshot] ophalen mislukt', e);
-  }
   updateStatus();
+
+  await loadFromNostr(); // parallel met het zoeken naar peers
 }
 
-// Bij weggaan: back-up proberen te versturen en peers laten weten dat we weg zijn.
-document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'hidden' && snapshotDirty) {
-    clearTimeout(snapshotTimer);
-    publishSnapshot();
-  }
-});
-
+// Bij weggaan: peers laten weten dat we weg zijn.
 window.addEventListener('pagehide', () => {
   clearInterval(presenceTimer);
   announcePresence('leave').catch(() => {});
