@@ -84,6 +84,9 @@ let snapshotTooBigWarned = false;
 
 // DOM
 const editorEl = document.getElementById('editor');
+const markdownEl = document.getElementById('markdownEditor');
+const viewToggle = document.getElementById('viewToggle');
+const cursorsEl = document.getElementById('remoteCursors');
 const docIdEl = document.getElementById('docId');
 const statusDot = document.getElementById('statusDot');
 const statusText = document.getElementById('statusText');
@@ -120,6 +123,15 @@ function showToast(message, duration = 3000) {
   toastTimer = setTimeout(() => toastEl.classList.remove('show'), duration);
 }
 
+const PEER_COLORS = ['#e91e63', '#9c27b0', '#3f51b5', '#009688', '#ff5722', '#795548'];
+
+/** Vaste kleur per peer, zodat avatar en cursor bij elkaar passen. */
+function colorFor(pk) {
+  let h = 0;
+  for (let i = 0; i < 8; i++) h = (h * 31 + pk.charCodeAt(i)) >>> 0;
+  return PEER_COLORS[h % PEER_COLORS.length];
+}
+
 function connectedPeers() {
   return [...peers.entries()].filter(([, p]) => p.connected).map(([pk]) => pk);
 }
@@ -135,11 +147,10 @@ function updateStatus() {
   }
 
   peersAvatars.replaceChildren();
-  const colors = ['#e91e63', '#9c27b0', '#3f51b5', '#009688', '#ff5722', '#795548'];
-  connected.forEach((pk, i) => {
+  connected.forEach((pk) => {
     const avatar = document.createElement('div');
     avatar.className = 'peer-avatar';
-    avatar.style.background = colors[i % colors.length];
+    avatar.style.background = colorFor(pk);
     avatar.textContent = pk.slice(0, 2).toUpperCase();
     peersAvatars.appendChild(avatar);
   });
@@ -229,12 +240,180 @@ function renderFromYjs() {
   const caret = document.activeElement === editorEl ? getCaretOffset() : null;
   editorEl.innerHTML = html;
   if (caret !== null) setCaretOffset(caret);
+  scheduleCursorDraw();
+}
+
+// ----------------------------------------------------------------------------
+// Cursors van peers
+//
+// Positie = tekst-offset in de opgemaakte editor (zelfde maat als
+// getCaretOffset). Gaat als JSON-tekstbericht over het DataChannel, naast de
+// binaire Yjs-updates. In de Markdown-weergave sturen we geen cursor (andere
+// tekst, dus andere offsets) en tonen we die van anderen ook niet.
+// ----------------------------------------------------------------------------
+
+/** pubkey -> tekst-offset */
+const remoteCursors = new Map();
+let lastSentCursor = null;
+let cursorSendTimer = null;
+let cursorDrawFrame = null;
+
+function localCursor() {
+  if (markdownMode || document.activeElement !== editorEl) return null;
+  return getCaretOffset();
+}
+
+function cursorMessage() {
+  return JSON.stringify({ type: 'cursor', offset: localCursor() });
+}
+
+function scheduleCursorSend() {
+  if (cursorSendTimer) return;
+  cursorSendTimer = setTimeout(() => {
+    cursorSendTimer = null;
+    const offset = localCursor();
+    if (offset === lastSentCursor) return;
+    lastSentCursor = offset;
+    const message = cursorMessage();
+    peers.forEach((peer) => {
+      if (peer.dc?.readyState === 'open') peer.dc.send(message);
+    });
+  }, 50);
+}
+
+function handleTextMessage(remote, data) {
+  let msg;
+  try {
+    msg = JSON.parse(data);
+  } catch {
+    return;
+  }
+  if (msg?.type !== 'cursor') return;
+  if (Number.isInteger(msg.offset) && msg.offset >= 0) remoteCursors.set(remote, msg.offset);
+  else remoteCursors.delete(remote);
+  scheduleCursorDraw();
+}
+
+/** Schermrechthoek van de positie op `offset` tekens in de editor. */
+function caretRectAt(offset) {
+  const walker = document.createTreeWalker(editorEl, NodeFilter.SHOW_TEXT);
+  let remaining = offset;
+  let node;
+  let last = null;
+  while ((node = walker.nextNode())) {
+    last = node;
+    if (remaining <= node.length) break;
+    remaining -= node.length;
+  }
+  if (!last) return null;
+  if (!node) remaining = last.length; // voorbij het einde: aan het einde zetten
+  const range = document.createRange();
+  range.setStart(last, Math.min(remaining, last.length));
+  range.collapse(true);
+  const rect = range.getClientRects()[0];
+  if (rect && rect.height) return rect;
+  // Lege regel e.d.: val terug op het omringende element.
+  const box = last.parentElement.getBoundingClientRect();
+  return { left: box.left, top: box.top, height: parseFloat(getComputedStyle(last.parentElement).lineHeight) || 20 };
+}
+
+function scheduleCursorDraw() {
+  if (cursorDrawFrame) return;
+  cursorDrawFrame = requestAnimationFrame(() => {
+    cursorDrawFrame = null;
+    drawCursors();
+  });
+}
+
+function drawCursors() {
+  cursorsEl.replaceChildren();
+  if (markdownMode) return;
+  const base = cursorsEl.getBoundingClientRect();
+  const view = editorEl.getBoundingClientRect();
+
+  remoteCursors.forEach((offset, pk) => {
+    if (!peers.get(pk)?.connected) return;
+    const rect = caretRectAt(offset);
+    if (!rect || rect.top < view.top || rect.top + rect.height > view.bottom) return; // buiten beeld
+
+    const color = colorFor(pk);
+    const cursor = document.createElement('div');
+    cursor.className = 'remote-cursor';
+    cursor.style.left = `${rect.left - base.left}px`;
+    cursor.style.top = `${rect.top - base.top}px`;
+    cursor.style.height = `${rect.height}px`;
+    cursor.style.background = color;
+    if (rect.top - view.top < 16) cursor.classList.add('label-below'); // label niet afknippen
+
+    const label = document.createElement('span');
+    label.className = 'remote-cursor-label';
+    label.style.background = color;
+    label.textContent = pk.slice(0, 2).toUpperCase();
+    cursor.appendChild(label);
+    cursorsEl.appendChild(cursor);
+  });
 }
 
 function setContent(html) {
   applyTextDiff(yText.toString(), sanitize(html || '<p>Leeg document</p>'));
   renderFromYjs();
-  editorEl.focus();
+  if (markdownMode) renderMarkdownView(true);
+  (markdownMode ? markdownEl : editorEl).focus();
+}
+
+// ----------------------------------------------------------------------------
+// Markdown-weergave
+//
+// Het document blijft HTML in Y.Text. In de Markdown-weergave tonen we
+// htmlToMarkdown(...) in een textarea; bij typen gaat markdownToHtml(...) via
+// dezelfde minimale diff naar Yjs. Markdown kent minder dan de HTML-editor
+// (bijv. geneste lijsten), dus de eerste bewerking hier normaliseert de opmaak.
+// ----------------------------------------------------------------------------
+
+let markdownMode = false;
+
+function syncMarkdownToYjs() {
+  applyTextDiff(yText.toString(), sanitize(markdownToHtml(markdownEl.value)));
+}
+
+/** Textarea bijwerken vanuit Yjs, met behoud van de cursor. */
+function renderMarkdownView(force = false) {
+  const old = markdownEl.value;
+  // Komt wat er staat al overeen met het document? Dan niet aanraken, zodat
+  // half getypte Markdown (extra witregels e.d.) niet wordt weggepoetst.
+  if (!force && sanitize(markdownToHtml(old)) === yText.toString()) return;
+  const md = htmlToMarkdown(yText.toString());
+  if (md === old) return;
+
+  let prefix = 0;
+  const min = Math.min(old.length, md.length);
+  while (prefix < min && old.charCodeAt(prefix) === md.charCodeAt(prefix)) prefix++;
+  const shift = md.length - old.length;
+  const map = (pos) => (pos <= prefix ? pos : Math.max(prefix, pos + shift));
+
+  const { selectionStart, selectionEnd } = markdownEl;
+  const focused = document.activeElement === markdownEl;
+  markdownEl.value = md;
+  if (focused) markdownEl.setSelectionRange(map(selectionStart), map(selectionEnd));
+}
+
+function setMarkdownMode(on) {
+  markdownMode = on;
+  if (on) {
+    markdownEl.value = htmlToMarkdown(yText.toString());
+  } else {
+    renderFromYjs();
+  }
+  markdownEl.hidden = !on;
+  editorEl.hidden = on;
+  viewToggle.classList.toggle('active', on);
+  viewToggle.setAttribute('aria-pressed', String(on));
+  document.querySelectorAll('.toolbar-btn[data-action]').forEach((btn) => {
+    btn.disabled = on;
+  });
+  (on ? markdownEl : editorEl).focus();
+  scheduleCursorSend(); // in Markdown sturen we geen cursor
+  scheduleCursorDraw();
 }
 
 // ----------------------------------------------------------------------------
@@ -370,7 +549,7 @@ function downloadBlob(content, type, filename) {
 }
 
 function downloadAsHtml() {
-  const content = sanitize(editorEl.innerHTML) || '<p>Leeg document</p>';
+  const content = sanitize(yText.toString()) || '<p>Leeg document</p>';
   const html = `<!DOCTYPE html>
 <html lang="nl">
 <head>
@@ -473,11 +652,11 @@ function htmlToMarkdown(html) {
   };
   walk(tpl.content);
   flush();
-  return `${blocks.join('\n\n')}\n`;
+  return blocks.length ? `${blocks.join('\n\n')}\n` : '';
 }
 
 function downloadAsMarkdown() {
-  downloadBlob(htmlToMarkdown(editorEl.innerHTML), 'text/markdown', `document-${shortId}.md`);
+  downloadBlob(htmlToMarkdown(yText.toString()), 'text/markdown', `document-${shortId}.md`);
   showToast('Document gedownload als Markdown!');
 }
 
@@ -558,7 +737,16 @@ newDocBtn.addEventListener('click', () => {
   window.location.hash = room.newRoomId(); // hashchange -> reload
 });
 
-editorEl.addEventListener('input', syncEditorToYjs);
+editorEl.addEventListener('input', () => {
+  syncEditorToYjs();
+  scheduleCursorDraw(); // tekst verschoven: cursors van anderen opnieuw plaatsen
+});
+markdownEl.addEventListener('input', syncMarkdownToYjs);
+document.addEventListener('selectionchange', scheduleCursorSend);
+editorEl.addEventListener('blur', scheduleCursorSend);
+editorEl.addEventListener('scroll', scheduleCursorDraw);
+window.addEventListener('resize', scheduleCursorDraw);
+viewToggle.addEventListener('click', () => setMarkdownMode(!markdownMode));
 
 editorEl.addEventListener('keydown', (e) => {
   if (!(e.ctrlKey || e.metaKey)) return;
@@ -686,6 +874,8 @@ function closePeer(remote) {
   const peer = peers.get(remote);
   if (!peer) return;
   peers.delete(remote);
+  remoteCursors.delete(remote);
+  scheduleCursorDraw();
   try {
     peer.dc?.close();
     peer.pc.close();
@@ -736,6 +926,11 @@ function setupDataChannel(remote, peer, dc) {
     updateStatus();
     showToast('P2P verbinding actief!');
     sendToPeer(remote, peer, Y.encodeStateAsUpdate(doc));
+    try {
+      dc.send(cursorMessage());
+    } catch {
+      /* niet erg */
+    }
   };
 
   dc.onclose = () => {
@@ -743,6 +938,10 @@ function setupDataChannel(remote, peer, dc) {
   };
 
   dc.onmessage = (event) => {
+    if (typeof event.data === 'string') {
+      handleTextMessage(remote, event.data);
+      return;
+    }
     if (!(event.data instanceof ArrayBuffer)) return;
     try {
       Y.applyUpdate(doc, new Uint8Array(event.data), remote);
@@ -946,13 +1145,16 @@ async function init() {
   const persistence = new IndexeddbPersistence(`docs-p2p-${keys.snapshotTag}`, doc);
 
   yText.observe((_event, transaction) => {
-    if (transaction.origin !== 'local') renderFromYjs();
+    if (transaction.origin === 'local') return;
+    renderFromYjs();
+    if (markdownMode) renderMarkdownView();
   });
 
   await waitForLocal(persistence);
   await migrateLegacyDatabase();
   renderFromYjs();
   editorEl.contentEditable = 'true'; // pas bewerken als de lokale kopie geladen is
+  viewToggle.disabled = false;
   editorEl.focus();
 
   doc.on('update', (update, origin) => {

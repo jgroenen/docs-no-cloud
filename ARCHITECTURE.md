@@ -67,6 +67,7 @@ Ciphertext format: `base64(version | iv(12) | AES-GCM ciphertext+tag)`. The AAD 
 3. On a valid presence event, the peer with the lower pubkey creates the offer. The higher peer answers a `join` with an immediate `here`.
 4. Signaling is non-trickle: the client waits for ICE gathering, then sends one full SDP per direction. The SDP holds the DTLS fingerprint and is authenticated with the room key, so a relay cannot man-in-the-middle the DataChannel.
 5. When the DataChannel opens, both sides send `Y.encodeStateAsUpdate(doc)`. After that, every update goes to every peer except the one it came from.
+   Binary messages are Yjs updates. Text messages are JSON: `{type: 'cursor', offset}` is the caret as a text offset in the rendered editor, or `null` when the caret is not in the editor or the sender is in the Markdown view. Clients ignore message types they do not know.
 6. On `failed`, `disconnected` or `closed`, the peer is dropped. The next presence event reconnects it.
 
 ## Snapshots (encrypted backup)

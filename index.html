@@ -115,17 +115,20 @@
             <polyline points="8 6 2 12 8 18"></polyline>
           </svg>
         </button>
+        <button class="toolbar-btn toolbar-toggle" id="viewToggle" type="button" aria-pressed="false" disabled title="Wissel tussen opgemaakte weergave en Markdown">
+          Markdown
+        </button>
       </div>
-      
+
       <div class="editor-content" id="editor" contenteditable="false" data-placeholder="Begin met typen..."></div>
+      <textarea class="editor-markdown" id="markdownEditor" spellcheck="false" aria-label="Markdown" placeholder="Begin met typen..." hidden></textarea>
+      <div class="remote-cursors" id="remoteCursors" aria-hidden="true"></div>
     </div>
   </main>
 
-  <footer class="footer">
-    Docs P2P — Lokaal-eerst, peer-to-peer samenwerken. 
-    Onderdeel van <a href="https://codefor.nl" target="_blank" rel="noopener noreferrer">Code for NL</a>.
-    <br>
-    Geen data in de cloud. Alles blijft op jouw apparaat.
+  <footer class="notice">
+    <strong>Let op: dit is een experiment, geen veilige omgeving. Deel hier niets gevoeligs.</strong>
+    Iedereen met de link kan het document lezen en bewerken. Een versleutelde kopie wordt bewaard op openbare Nostr-relays.
   </footer>
 
   <div class="toast" id="toast"></div>
