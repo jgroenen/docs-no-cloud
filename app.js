@@ -320,13 +320,49 @@ function setCaretOffset(offset) {
   sel.addRange(range);
 }
 
-function renderFromYjs() {
+/**
+ * Hoe verschuift een tekst-offset door de wijziging van oldText naar newText?
+ * Zelfde prefix/suffix-vergelijking als applyTextDiff: een positie vóór de
+ * wijziging blijft staan, een positie erachter schuift mee.
+ * Met `after = true` gaat een positie óp of in de wijziging naar het einde
+ * ervan: voor de cursor van wie de wijziging zelf maakte, die staat achter
+ * zijn nieuwe tekst.
+ */
+function offsetMapper(oldText, newText) {
+  const min = Math.min(oldText.length, newText.length);
+  let start = 0;
+  while (start < min && oldText.charCodeAt(start) === newText.charCodeAt(start)) start++;
+  let suffix = 0;
+  while (suffix < min - start && oldText.charCodeAt(oldText.length - 1 - suffix) === newText.charCodeAt(newText.length - 1 - suffix)) suffix++;
+  const oldEnd = oldText.length - suffix;
+  const delta = newText.length - oldText.length;
+  return (offset, after = false) => {
+    if (after && offset >= start && offset <= oldEnd) return newText.length - suffix;
+    if (offset <= start) return offset;
+    if (offset >= oldEnd) return offset + delta;
+    return newText.length - suffix; // binnen het gewijzigde stuk: naar het einde ervan
+  };
+}
+
+/** Tekst van de editor zoals bij de vorige render/invoer, voor offsetMapper. */
+let lastEditorText = '';
+
+/** `author`: de peer van wie de wijziging komt; diens cursor gaat achter de nieuwe tekst. */
+function shiftRemoteCursors(map, author = null) {
+  remoteCursors.forEach((offset, pk) => remoteCursors.set(pk, map(offset, pk === author)));
+  scheduleCursorDraw();
+}
+
+function renderFromYjs(origin = null) {
   const html = sanitize(yText.toString());
   if (editorEl.innerHTML === html) return;
   const caret = document.activeElement === editorEl ? getCaretOffset() : null;
+  const oldText = editorEl.textContent;
   editorEl.innerHTML = html;
-  if (caret !== null) setCaretOffset(caret);
-  scheduleCursorDraw();
+  lastEditorText = editorEl.textContent;
+  const map = offsetMapper(oldText, lastEditorText);
+  if (caret !== null) setCaretOffset(map(caret)); // eigen cursor schuift mee met tekst ervóór
+  shiftRemoteCursors(map, origin);
 }
 
 // ----------------------------------------------------------------------------
@@ -832,7 +868,10 @@ newDocBtn.addEventListener('click', () => {
 
 editorEl.addEventListener('input', () => {
   syncEditorToYjs();
-  scheduleCursorDraw(); // tekst verschoven: cursors van anderen opnieuw plaatsen
+  // Eigen invoer: cursors van anderen achter de wijziging schuiven mee.
+  const text = editorEl.textContent;
+  shiftRemoteCursors(offsetMapper(lastEditorText, text));
+  lastEditorText = text;
 });
 markdownEl.addEventListener('input', syncMarkdownToYjs);
 document.addEventListener('selectionchange', scheduleCursorSend);
@@ -1252,7 +1291,7 @@ async function init() {
 
   yText.observe((_event, transaction) => {
     if (transaction.origin === 'local') return;
-    renderFromYjs();
+    renderFromYjs(transaction.origin); // bij een peer: diens pubkey
     if (markdownMode) renderMarkdownView();
   });
 
