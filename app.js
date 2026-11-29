@@ -1,0 +1,1005 @@
+// ============================================================================
+// Docs P2P: lokaal-eerst, peer-to-peer samenwerken
+//
+//  - Yjs (CRDT) voor het document, IndexedDB voor de lokale kopie
+//  - Nostr alleen voor: elkaar vinden (presence), WebRTC-signaling, en een
+//    versleutelde back-up van het document (snapshot)
+//  - WebRTC DataChannels voor de live synchronisatie
+//
+// Alles wat over Nostr gaat is versleuteld met sleutels die uit het #hash-deel
+// van de URL zijn afgeleid (zie room.js). Relays zien alleen willekeurige tags,
+// tijdelijke pubkeys en ciphertext.
+// ============================================================================
+
+import { Y, IndexeddbPersistence, SimplePool, finalizeEvent, generateSecretKey, getPublicKey, DOMPurify } from './vendor.js';
+import * as room from './room.js';
+
+// ----------------------------------------------------------------------------
+// Configuratie
+// ----------------------------------------------------------------------------
+
+// Houd deze lijst gelijk aan connect-src in de CSP van index.html.
+// Getest (nov 2026): ephemeral events worden live doorgegeven en een snapshot
+// van 50 KB wordt bewaard. Niet geschikt: relay.primal.net (geeft ephemeral
+// events niet door), relay.damus.io (gaf 503), relay.nostr.band (aggregator).
+const NOSTR_RELAYS = ['wss://nos.lol', 'wss://relay.snort.social', 'wss://nostr.mom', 'wss://relay.nostr.net'];
+
+const ICE_SERVERS = [{ urls: 'stun:stun.l.google.com:19302' }, { urls: 'stun:stun1.l.google.com:19302' }];
+
+// Ephemeral kinds (20000-29999): relays sturen ze door maar slaan ze niet op.
+const KIND_PRESENCE = 21078;
+const KIND_SIGNAL = 21079;
+// Parameterized replaceable (NIP-78): relay bewaart per (pubkey, d-tag) alleen de nieuwste.
+const KIND_SNAPSHOT = 30078;
+
+const PRESENCE_INTERVAL_MS = 30_000;
+const TOPIC_EPOCH_MS = 60 * 60 * 1000; // presence-tag wisselt elk uur
+const MAX_EVENT_AGE_S = 120; // oudere presence/signals negeren
+const PEER_CONNECT_TIMEOUT_MS = 30_000;
+const ICE_GATHER_TIMEOUT_MS = 3_000;
+const SNAPSHOT_DELAY_MS = 20_000; // back-up uiterlijk 20 s na een wijziging
+const SNAPSHOT_MAX_CHARS = 60_000; // veel relays weigeren events boven ~64 KB
+const SNAPSHOT_QUERY_WAIT_MS = 4_000;
+
+// Alleen de opmaak die de editor zelf kan maken. Geen attributen: dus geen
+// on*-handlers, geen style, geen links.
+const SANITIZE_CONFIG = {
+  ALLOWED_TAGS: ['p', 'br', 'div', 'span', 'h1', 'h2', 'h3', 'strong', 'b', 'em', 'i', 'u', 'ul', 'ol', 'li', 'blockquote', 'pre', 'code'],
+  ALLOWED_ATTR: [],
+};
+
+// ----------------------------------------------------------------------------
+// State
+// ----------------------------------------------------------------------------
+
+let roomId;
+let keys; // afgeleide sleutels/tags, zie room.deriveRoom
+let shortId; // weergave-ID (afgeleid, niet het geheim zelf)
+
+let doc;
+let yText;
+
+let pool;
+let secretKey; // tijdelijke sessie-identiteit
+let pubkey;
+let snapshotSecretKey; // gedeelde identiteit voor de back-up
+let snapshotPubkey;
+
+let topics = []; // [vorig uur, dit uur, volgend uur]
+let currentTopic;
+let presenceSub;
+let signalSub;
+let topicTimer;
+let presenceTimer;
+let replyTimer;
+const seenEvents = new Set();
+
+/** pubkey -> { pc, dc, connected, initiator } */
+const peers = new Map();
+
+let snapshotDirty = false;
+let snapshotTimer = null;
+let snapshotBusy = false;
+let snapshotTooBigWarned = false;
+
+// DOM
+const editorEl = document.getElementById('editor');
+const docIdEl = document.getElementById('docId');
+const statusDot = document.getElementById('statusDot');
+const statusText = document.getElementById('statusText');
+const peersAvatars = document.getElementById('peersAvatars');
+const shareBtn = document.getElementById('shareBtn');
+const openBtn = document.getElementById('openBtn');
+const downloadBtn = document.getElementById('downloadBtn');
+const newDocBtn = document.getElementById('newDocBtn');
+const toastEl = document.getElementById('toast');
+
+// ----------------------------------------------------------------------------
+// Utilities
+// ----------------------------------------------------------------------------
+
+const nowS = () => Math.floor(Date.now() / 1000);
+const short = (pk) => pk.slice(0, 8);
+const sanitize = (html) => DOMPurify.sanitize(html, SANITIZE_CONFIG);
+const tagValue = (event, name) => event.tags.find((t) => t[0] === name)?.[1];
+
+function getRoomId() {
+  const id = window.location.hash.slice(1);
+  if (room.isValidRoomId(id)) return id;
+  const fresh = room.newRoomId();
+  history.replaceState(null, '', `#${fresh}`);
+  if (id) setTimeout(() => showToast('Deze link was te kort om veilig te zijn: er is een nieuw document gemaakt.', 6000), 0);
+  return fresh;
+}
+
+let toastTimer;
+function showToast(message, duration = 3000) {
+  toastEl.textContent = message;
+  toastEl.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => toastEl.classList.remove('show'), duration);
+}
+
+function connectedPeers() {
+  return [...peers.entries()].filter(([, p]) => p.connected).map(([pk]) => pk);
+}
+
+function updateStatus() {
+  const connected = connectedPeers();
+  if (connected.length === 0) {
+    statusDot.className = 'status-dot';
+    statusText.textContent = 'Alleen jij';
+  } else {
+    statusDot.className = 'status-dot connected';
+    statusText.textContent = `${connected.length + 1} gebruikers`;
+  }
+
+  peersAvatars.replaceChildren();
+  const colors = ['#e91e63', '#9c27b0', '#3f51b5', '#009688', '#ff5722', '#795548'];
+  connected.forEach((pk, i) => {
+    const avatar = document.createElement('div');
+    avatar.className = 'peer-avatar';
+    avatar.style.background = colors[i % colors.length];
+    avatar.textContent = pk.slice(0, 2).toUpperCase();
+    peersAvatars.appendChild(avatar);
+  });
+}
+
+function escapeHtml(s) {
+  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
+// ----------------------------------------------------------------------------
+// Editor <-> Yjs
+//
+// De editor is (nog) een contenteditable waarvan de HTML als tekst in een
+// Y.Text staat. Lokale wijzigingen worden als minimale diff doorgegeven (niet
+// meer "alles wissen + alles invoegen"), zodat gelijktijdige bewerkingen op
+// verschillende plekken netjes samengaan.
+// ----------------------------------------------------------------------------
+
+function isHighSurrogate(code) {
+  return code >= 0xd800 && code <= 0xdbff;
+}
+
+function applyTextDiff(oldStr, newStr) {
+  if (oldStr === newStr) return;
+  const minLen = Math.min(oldStr.length, newStr.length);
+  let start = 0;
+  while (start < minLen && oldStr.charCodeAt(start) === newStr.charCodeAt(start)) start++;
+  if (start > 0 && isHighSurrogate(oldStr.charCodeAt(start - 1))) start--; // niet midden in een emoji knippen
+
+  let endOld = oldStr.length;
+  let endNew = newStr.length;
+  while (endOld > start && endNew > start && oldStr.charCodeAt(endOld - 1) === newStr.charCodeAt(endNew - 1)) {
+    endOld--;
+    endNew--;
+  }
+  if (endOld < oldStr.length && isHighSurrogate(oldStr.charCodeAt(endOld - 1))) {
+    endOld++;
+    endNew++;
+  }
+
+  doc.transact(() => {
+    if (endOld > start) yText.delete(start, endOld - start);
+    if (endNew > start) yText.insert(start, newStr.slice(start, endNew));
+  }, 'local');
+}
+
+function syncEditorToYjs() {
+  applyTextDiff(yText.toString(), sanitize(editorEl.innerHTML));
+}
+
+/** Cursorpositie als tekst-offset binnen de hele editor. */
+function getCaretOffset() {
+  const sel = window.getSelection();
+  if (!sel.rangeCount || !editorEl.contains(sel.anchorNode)) return null;
+  const range = sel.getRangeAt(0);
+  const pre = document.createRange();
+  pre.selectNodeContents(editorEl);
+  pre.setEnd(range.startContainer, range.startOffset);
+  return pre.toString().length;
+}
+
+function setCaretOffset(offset) {
+  const sel = window.getSelection();
+  const range = document.createRange();
+  const walker = document.createTreeWalker(editorEl, NodeFilter.SHOW_TEXT);
+  let remaining = offset;
+  let node;
+  while ((node = walker.nextNode())) {
+    if (remaining <= node.length) {
+      range.setStart(node, remaining);
+      range.collapse(true);
+      sel.removeAllRanges();
+      sel.addRange(range);
+      return;
+    }
+    remaining -= node.length;
+  }
+  range.selectNodeContents(editorEl);
+  range.collapse(false);
+  sel.removeAllRanges();
+  sel.addRange(range);
+}
+
+function renderFromYjs() {
+  const html = sanitize(yText.toString());
+  if (editorEl.innerHTML === html) return;
+  const caret = document.activeElement === editorEl ? getCaretOffset() : null;
+  editorEl.innerHTML = html;
+  if (caret !== null) setCaretOffset(caret);
+}
+
+function setContent(html) {
+  applyTextDiff(yText.toString(), sanitize(html || '<p>Leeg document</p>'));
+  renderFromYjs();
+  editorEl.focus();
+}
+
+// ----------------------------------------------------------------------------
+// Bestanden openen
+// ----------------------------------------------------------------------------
+
+function openFile() {
+  const input = document.createElement('input');
+  input.type = 'file';
+  input.accept = '.html,.htm,.md,.markdown,.txt';
+  input.addEventListener('change', handleFileOpen);
+  input.click();
+}
+
+async function handleFileOpen(event) {
+  const file = event.target.files[0];
+  if (!file) return;
+  try {
+    const text = await file.text();
+    const name = file.name.toLowerCase();
+    let html;
+    if (name.endsWith('.md') || name.endsWith('.markdown')) html = markdownToHtml(text);
+    else if (name.endsWith('.txt')) html = textToHtml(text);
+    else html = new DOMParser().parseFromString(text, 'text/html').body.innerHTML;
+    setContent(html); // setContent sanitized altijd
+    showToast(`Bestand "${file.name}" geopend!`);
+  } catch (error) {
+    console.error('Error opening file:', error);
+    showToast('Fout bij openen van bestand');
+  }
+}
+
+function markdownInline(s) {
+  return escapeHtml(s)
+    .replace(/`([^`]+)`/g, '<code>$1</code>')
+    .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
+    .replace(/(^|[^\w*])\*(?!\s)(.+?)\*(?!\w)/g, '$1<em>$2</em>')
+    .replace(/(^|[^\w])_(?!\s)(.+?)_(?!\w)/g, '$1<u>$2</u>'); // geen match binnen snake_case
+}
+
+function markdownToHtml(markdown) {
+  const out = [];
+  let para = [];
+  let list = null;
+  let code = null;
+
+  const flushPara = () => {
+    if (para.length) out.push(`<p>${para.map(markdownInline).join('<br>')}</p>`);
+    para = [];
+  };
+  const closeList = () => {
+    if (list) out.push(`</${list}>`);
+    list = null;
+  };
+
+  for (const line of markdown.replace(/\r\n?/g, '\n').split('\n')) {
+    if (code) {
+      if (/^```/.test(line)) {
+        out.push(`<pre><code>${escapeHtml(code.join('\n'))}</code></pre>`);
+        code = null;
+      } else {
+        code.push(line);
+      }
+      continue;
+    }
+    if (/^```/.test(line)) {
+      flushPara();
+      closeList();
+      code = [];
+      continue;
+    }
+
+    let m;
+    if ((m = line.match(/^(#{1,3})\s+(.*)$/))) {
+      flushPara();
+      closeList();
+      out.push(`<h${m[1].length}>${markdownInline(m[2])}</h${m[1].length}>`);
+      continue;
+    }
+    if ((m = line.match(/^>\s?(.*)$/))) {
+      flushPara();
+      closeList();
+      out.push(`<blockquote>${markdownInline(m[1])}</blockquote>`);
+      continue;
+    }
+    const ul = line.match(/^\s*[-*+]\s+(.*)$/);
+    const ol = line.match(/^\s*\d+[.)]\s+(.*)$/);
+    if (ul || ol) {
+      flushPara();
+      const type = ul ? 'ul' : 'ol';
+      if (list !== type) {
+        closeList();
+        out.push(`<${type}>`);
+        list = type;
+      }
+      out.push(`<li>${markdownInline((ul || ol)[1])}</li>`);
+      continue;
+    }
+    if (!line.trim()) {
+      flushPara();
+      closeList();
+      continue;
+    }
+    closeList();
+    para.push(line);
+  }
+  if (code) out.push(`<pre><code>${escapeHtml(code.join('\n'))}</code></pre>`);
+  flushPara();
+  closeList();
+  return out.join('');
+}
+
+function textToHtml(text) {
+  return text
+    .replace(/\r\n?/g, '\n')
+    .split('\n')
+    .filter((line) => line.trim())
+    .map((line) => `<p>${escapeHtml(line)}</p>`)
+    .join('');
+}
+
+// ----------------------------------------------------------------------------
+// Opslaan
+// ----------------------------------------------------------------------------
+
+function downloadBlob(content, type, filename) {
+  const url = URL.createObjectURL(new Blob([content], { type }));
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function downloadAsHtml() {
+  const content = sanitize(editorEl.innerHTML) || '<p>Leeg document</p>';
+  const html = `<!DOCTYPE html>
+<html lang="nl">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Document ${shortId}</title>
+  <style>
+    body { font-family: -apple-system, sans-serif; max-width: 800px; margin: 2em auto; padding: 1em; line-height: 1.6; }
+    h1, h2, h3 { margin-top: 1.5em; margin-bottom: 0.5em; }
+    blockquote { margin: 1em 0; padding-left: 1em; border-left: 3px solid #ddd; color: #666; }
+    pre { background: #f5f5f5; padding: 1em; border-radius: 4px; overflow-x: auto; }
+  </style>
+</head>
+<body>
+${content}
+</body>
+</html>`;
+  downloadBlob(html, 'text/html', `document-${shortId}.html`);
+  showToast('Document gedownload als HTML!');
+}
+
+const INLINE_TAGS = new Set(['strong', 'b', 'em', 'i', 'u', 'code', 'span', 'br']);
+
+function inlineToMarkdown(node) {
+  return [...node.childNodes]
+    .map((n) => {
+      if (n.nodeType === Node.TEXT_NODE) return n.textContent;
+      if (n.nodeType !== Node.ELEMENT_NODE) return '';
+      const inner = inlineToMarkdown(n);
+      switch (n.tagName.toLowerCase()) {
+        case 'strong':
+        case 'b':
+          return inner.trim() ? `**${inner}**` : inner;
+        case 'em':
+        case 'i':
+          return inner.trim() ? `*${inner}*` : inner;
+        case 'u':
+          return inner.trim() ? `_${inner}_` : inner;
+        case 'code':
+          return `\`${inner}\``;
+        case 'br':
+          return '\n';
+        default:
+          return inner;
+      }
+    })
+    .join('');
+}
+
+function htmlToMarkdown(html) {
+  const tpl = document.createElement('template');
+  tpl.innerHTML = sanitize(html);
+  const blocks = [];
+  let pending = '';
+  const flush = () => {
+    if (pending.trim()) blocks.push(pending.trim());
+    pending = '';
+  };
+
+  const walk = (parent) => {
+    for (const n of parent.childNodes) {
+      if (n.nodeType === Node.TEXT_NODE) {
+        pending += n.textContent;
+        continue;
+      }
+      if (n.nodeType !== Node.ELEMENT_NODE) continue;
+      const tag = n.tagName.toLowerCase();
+      if (INLINE_TAGS.has(tag)) {
+        pending += inlineToMarkdown({ childNodes: [n] });
+        continue;
+      }
+      flush();
+      switch (tag) {
+        case 'h1':
+        case 'h2':
+        case 'h3':
+          blocks.push(`${'#'.repeat(Number(tag[1]))} ${inlineToMarkdown(n).trim()}`);
+          break;
+        case 'blockquote':
+          blocks.push(inlineToMarkdown(n).trim().split('\n').map((l) => `> ${l}`).join('\n'));
+          break;
+        case 'pre':
+          blocks.push(`\`\`\`\n${n.textContent.replace(/\n$/, '')}\n\`\`\``);
+          break;
+        case 'ul':
+        case 'ol': {
+          let i = 1;
+          const items = [...n.children]
+            .filter((c) => c.tagName === 'LI')
+            .map((li) => `${tag === 'ol' ? `${i++}.` : '-'} ${inlineToMarkdown(li).trim()}`);
+          if (items.length) blocks.push(items.join('\n'));
+          break;
+        }
+        default: // p, div, li buiten een lijst
+          if (n.querySelector('h1,h2,h3,ul,ol,blockquote,pre,p,div')) walk(n);
+          else pending = inlineToMarkdown(n);
+          flush();
+      }
+    }
+  };
+  walk(tpl.content);
+  flush();
+  return `${blocks.join('\n\n')}\n`;
+}
+
+function downloadAsMarkdown() {
+  downloadBlob(htmlToMarkdown(editorEl.innerHTML), 'text/markdown', `document-${shortId}.md`);
+  showToast('Document gedownload als Markdown!');
+}
+
+function showDownloadMenu() {
+  document.querySelector('.menu')?.remove();
+  const rect = downloadBtn.getBoundingClientRect();
+  const menu = document.createElement('div');
+  menu.className = 'menu';
+  menu.style.top = `${rect.bottom + 5}px`;
+  menu.style.left = `${rect.left}px`;
+
+  const close = () => {
+    menu.remove();
+    document.removeEventListener('click', onOutside);
+  };
+  const onOutside = (e) => {
+    if (!menu.contains(e.target)) close();
+  };
+
+  for (const [label, action] of [
+    ['📄 HTML bestand', downloadAsHtml],
+    ['📝 Markdown bestand', downloadAsMarkdown],
+  ]) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.textContent = label;
+    btn.addEventListener('click', () => {
+      action();
+      close();
+    });
+    menu.appendChild(btn);
+  }
+
+  document.body.appendChild(menu);
+  setTimeout(() => document.addEventListener('click', onOutside), 0);
+}
+
+// ----------------------------------------------------------------------------
+// Toolbar & events
+// ----------------------------------------------------------------------------
+
+function execCommand(command, value = null) {
+  document.execCommand(command, false, value);
+  editorEl.focus();
+  syncEditorToYjs();
+}
+
+const TOOLBAR_ACTIONS = {
+  bold: () => execCommand('bold'),
+  italic: () => execCommand('italic'),
+  underline: () => execCommand('underline'),
+  h1: () => execCommand('formatBlock', 'h1'),
+  h2: () => execCommand('formatBlock', 'h2'),
+  h3: () => execCommand('formatBlock', 'h3'),
+  ul: () => execCommand('insertUnorderedList'),
+  ol: () => execCommand('insertOrderedList'),
+  quote: () => execCommand('formatBlock', 'blockquote'),
+  code: () => execCommand('formatBlock', 'pre'),
+};
+
+document.querySelectorAll('.toolbar-btn').forEach((btn) => {
+  btn.addEventListener('click', () => TOOLBAR_ACTIONS[btn.dataset.action]?.());
+});
+
+shareBtn.addEventListener('click', async () => {
+  try {
+    await navigator.clipboard.writeText(window.location.href);
+    showToast('Link gekopieerd! Iedereen met deze link kan het document lezen en bewerken.', 4000);
+  } catch {
+    showToast('Kon link niet kopiëren');
+  }
+});
+
+openBtn.addEventListener('click', openFile);
+downloadBtn.addEventListener('click', showDownloadMenu);
+
+newDocBtn.addEventListener('click', () => {
+  window.location.hash = room.newRoomId(); // hashchange -> reload
+});
+
+editorEl.addEventListener('input', syncEditorToYjs);
+
+editorEl.addEventListener('keydown', (e) => {
+  if (!(e.ctrlKey || e.metaKey)) return;
+  const action = { b: 'bold', i: 'italic', u: 'underline' }[e.key.toLowerCase()];
+  if (action) {
+    e.preventDefault();
+    TOOLBAR_ACTIONS[action]();
+  }
+});
+
+window.addEventListener('hashchange', () => window.location.reload());
+
+// ----------------------------------------------------------------------------
+// Nostr: presence (versleuteld, ephemeral)
+//
+// Tag  : HKDF(roomId, "topic/<uur>"), dus niet terug te rekenen naar de URL.
+// Inhoud: AES-GCM(signal-key), met de afzender-pubkey en de tag als AAD.
+// Wie de URL niet heeft, kan het bericht niet lezen en ook geen geldig
+// bericht maken.
+// ----------------------------------------------------------------------------
+
+async function refreshTopics() {
+  const epoch = Math.floor(Date.now() / TOPIC_EPOCH_MS);
+  topics = await Promise.all([epoch - 1, epoch, epoch + 1].map((e) => keys.topicFor(e)));
+  currentTopic = topics[1];
+
+  presenceSub?.close();
+  signalSub?.close();
+  const since = nowS() - MAX_EVENT_AGE_S;
+
+  presenceSub = pool.subscribeMany(NOSTR_RELAYS, { kinds: [KIND_PRESENCE], '#t': topics, since }, {
+    onevent: (event) => handlePresence(event).catch((e) => console.warn('[Nostr] presence', e)),
+  });
+  signalSub = pool.subscribeMany(NOSTR_RELAYS, { kinds: [KIND_SIGNAL], '#p': [pubkey], '#t': topics, since }, {
+    onevent: (event) => handleSignal(event).catch((e) => console.warn('[P2P] signal', e)),
+  });
+
+  clearTimeout(topicTimer);
+  topicTimer = setTimeout(refreshTopics, (epoch + 1) * TOPIC_EPOCH_MS - Date.now() + 1000);
+}
+
+async function publish(event) {
+  const results = await Promise.allSettled(pool.publish(NOSTR_RELAYS, event));
+  return results.filter((r) => r.status === 'fulfilled').length;
+}
+
+async function announcePresence(type = 'here') {
+  if (!currentTopic) return;
+  const content = await room.sealJSON(keys.signalKey, { type, ts: Date.now() }, `presence|${pubkey}|${currentTopic}`);
+  const event = finalizeEvent(
+    { kind: KIND_PRESENCE, created_at: nowS(), tags: [['t', currentTopic]], content },
+    secretKey,
+  );
+  const ok = await publish(event);
+  console.log(`[Nostr] presence '${type}' naar ${ok}/${NOSTR_RELAYS.length} relays`);
+}
+
+/** Valideert een binnenkomend event: niet van onszelf, recent, onze tag, niet dubbel. */
+function acceptEvent(event) {
+  if (event.pubkey === pubkey) return null;
+  if (seenEvents.has(event.id)) return null;
+  seenEvents.add(event.id);
+  if (Math.abs(nowS() - event.created_at) > MAX_EVENT_AGE_S) return null;
+  const topic = tagValue(event, 't');
+  return topics.includes(topic) ? topic : null;
+}
+
+async function handlePresence(event) {
+  const topic = acceptEvent(event);
+  if (!topic) return;
+
+  let msg;
+  try {
+    msg = await room.openJSON(keys.signalKey, event.content, `presence|${event.pubkey}|${topic}`);
+  } catch {
+    return; // niet van iemand met deze link
+  }
+
+  const remote = event.pubkey;
+  if (msg.type === 'leave') {
+    closePeer(remote);
+    return;
+  }
+
+  const existing = peers.get(remote);
+  if (existing) return; // al verbonden of bezig
+
+  console.log(`[Nostr] peer gevonden: ${short(remote)}`);
+  if (pubkey < remote) {
+    // Wij zijn de laagste: wij starten de verbinding.
+    await createPeer(remote, true);
+  } else if (msg.type === 'join') {
+    // De ander moet starten: laat direct weten dat we er zijn, in plaats van
+    // te wachten op de volgende periodieke presence.
+    clearTimeout(replyTimer);
+    replyTimer = setTimeout(() => announcePresence('here'), 250 + Math.random() * 750);
+  }
+}
+
+// ----------------------------------------------------------------------------
+// WebRTC-signaling via Nostr (versleuteld, ephemeral, zonder trickle-ICE)
+//
+// We wachten tot alle ICE-candidates verzameld zijn en sturen één complete SDP.
+// Dat zijn 2 berichten per verbinding in plaats van tientallen.
+// De SDP bevat de DTLS-fingerprint. Omdat hij met de room-key versleuteld en
+// geauthenticeerd is, kan een relay geen man-in-the-middle doen: de
+// DataChannel loopt gegarandeerd naar iemand met de link.
+// ----------------------------------------------------------------------------
+
+function waitForIceGathering(pc) {
+  if (pc.iceGatheringState === 'complete') return Promise.resolve();
+  return new Promise((resolve) => {
+    const done = () => {
+      pc.removeEventListener('icegatheringstatechange', check);
+      clearTimeout(timer);
+      resolve();
+    };
+    const check = () => pc.iceGatheringState === 'complete' && done();
+    const timer = setTimeout(done, ICE_GATHER_TIMEOUT_MS);
+    pc.addEventListener('icegatheringstatechange', check);
+  });
+}
+
+function closePeer(remote) {
+  const peer = peers.get(remote);
+  if (!peer) return;
+  peers.delete(remote);
+  try {
+    peer.dc?.close();
+    peer.pc.close();
+  } catch {
+    /* al dicht */
+  }
+  updateStatus();
+}
+
+async function createPeer(remote, initiator) {
+  closePeer(remote);
+  const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
+  const peer = { pc, dc: null, connected: false, initiator };
+  peers.set(remote, peer);
+
+  pc.ondatachannel = (e) => setupDataChannel(remote, peer, e.channel);
+  pc.onconnectionstatechange = () => {
+    console.log(`[P2P] ${short(remote)}: ${pc.connectionState}`);
+    if (['failed', 'closed', 'disconnected'].includes(pc.connectionState) && peers.get(remote) === peer) {
+      closePeer(remote); // de volgende presence bouwt hem zo nodig opnieuw op
+    }
+  };
+
+  setTimeout(() => {
+    if (peers.get(remote) === peer && !peer.connected) {
+      console.log(`[P2P] ${short(remote)}: time-out`);
+      closePeer(remote);
+    }
+  }, PEER_CONNECT_TIMEOUT_MS);
+
+  if (initiator) {
+    setupDataChannel(remote, peer, pc.createDataChannel('yjs', { ordered: true }));
+    await pc.setLocalDescription(await pc.createOffer());
+    await waitForIceGathering(pc);
+    if (peers.get(remote) !== peer) return peer;
+    await sendSignal(remote, { type: 'offer', sdp: pc.localDescription.sdp });
+  }
+  return peer;
+}
+
+function setupDataChannel(remote, peer, dc) {
+  peer.dc = dc;
+  dc.binaryType = 'arraybuffer';
+
+  dc.onopen = () => {
+    console.log(`[P2P] datachannel open met ${short(remote)}`);
+    peer.connected = true;
+    updateStatus();
+    showToast('P2P verbinding actief!');
+    sendToPeer(remote, peer, Y.encodeStateAsUpdate(doc));
+  };
+
+  dc.onclose = () => {
+    if (peers.get(remote) === peer) closePeer(remote);
+  };
+
+  dc.onmessage = (event) => {
+    if (!(event.data instanceof ArrayBuffer)) return;
+    try {
+      Y.applyUpdate(doc, new Uint8Array(event.data), remote);
+    } catch (e) {
+      console.warn(`[P2P] ongeldige update van ${short(remote)}`, e);
+    }
+  };
+}
+
+function sendToPeer(remote, peer, update) {
+  const max = peer.pc.sctp?.maxMessageSize || 256 * 1024;
+  if (update.byteLength > max) {
+    console.warn(`[P2P] update van ${update.byteLength} bytes is te groot voor ${short(remote)} (max ${max})`);
+    return;
+  }
+  try {
+    peer.dc.send(update);
+  } catch (e) {
+    console.warn(`[P2P] versturen naar ${short(remote)} mislukt`, e);
+  }
+}
+
+/** Stuur elke update naar alle peers, behalve naar de peer waar hij vandaan kwam. */
+function broadcastUpdate(update, origin) {
+  peers.forEach((peer, remote) => {
+    if (remote === origin || peer.dc?.readyState !== 'open') return;
+    sendToPeer(remote, peer, update);
+  });
+}
+
+async function sendSignal(remote, message) {
+  const content = await room.sealJSON(keys.signalKey, message, `signal|${pubkey}|${remote}|${currentTopic}`);
+  const event = finalizeEvent(
+    { kind: KIND_SIGNAL, created_at: nowS(), tags: [['p', remote], ['t', currentTopic]], content },
+    secretKey,
+  );
+  const ok = await publish(event);
+  if (!ok) console.warn(`[P2P] signal naar ${short(remote)} kwam bij geen enkele relay aan`);
+}
+
+async function handleSignal(event) {
+  const topic = acceptEvent(event);
+  if (!topic || tagValue(event, 'p') !== pubkey) return;
+
+  const remote = event.pubkey;
+  let signal;
+  try {
+    signal = await room.openJSON(keys.signalKey, event.content, `signal|${remote}|${pubkey}|${topic}`);
+  } catch {
+    return; // niet van iemand met deze link
+  }
+
+  if (signal.type === 'offer' && typeof signal.sdp === 'string') {
+    const existing = peers.get(remote);
+    // Glare: allebei een offer gestuurd. De laagste pubkey wint.
+    if (existing?.initiator && !existing.connected && pubkey < remote) return;
+    const peer = await createPeer(remote, false);
+    await peer.pc.setRemoteDescription({ type: 'offer', sdp: signal.sdp });
+    await peer.pc.setLocalDescription(await peer.pc.createAnswer());
+    await waitForIceGathering(peer.pc);
+    if (peers.get(remote) !== peer) return;
+    await sendSignal(remote, { type: 'answer', sdp: peer.pc.localDescription.sdp });
+  } else if (signal.type === 'answer' && typeof signal.sdp === 'string') {
+    const peer = peers.get(remote);
+    if (peer?.pc.signalingState === 'have-local-offer') {
+      await peer.pc.setRemoteDescription({ type: 'answer', sdp: signal.sdp });
+    }
+  }
+}
+
+// ----------------------------------------------------------------------------
+// Versleutelde back-up (snapshot) op Nostr
+//
+// Inhoud: AES-GCM(snapshot-key, gzip(Y.encodeStateAsUpdate(doc)))
+// Event : kind 30078, d = snapshot-tag, ondertekend met een uit de URL
+//         afgeleide sleutel. Alle deelnemers schrijven dus als dezelfde pubkey
+//         en de relay bewaart alleen de nieuwste versie.
+// Omdat het een Yjs-state is, gaan snapshots nooit verloren door
+// "last write wins": vóór het publiceren halen we de huidige snapshot op en
+// voegen we hem samen. Bij het laden passen we alle gevonden versies toe.
+// ----------------------------------------------------------------------------
+
+async function fetchSnapshots() {
+  const events = await pool.querySync(
+    NOSTR_RELAYS,
+    { kinds: [KIND_SNAPSHOT], authors: [snapshotPubkey], '#d': [keys.snapshotTag] },
+    { maxWait: SNAPSHOT_QUERY_WAIT_MS },
+  );
+  const merged = new Y.Doc();
+  let found = 0;
+  for (const event of events) {
+    try {
+      const update = await room.openSnapshot(keys.snapshotKey, event.content, `snapshot|${keys.snapshotTag}`);
+      Y.applyUpdate(merged, update);
+      found++;
+    } catch (e) {
+      console.warn('[Snapshot] kon versie niet openen', e);
+    }
+  }
+  if (found) Y.applyUpdate(doc, Y.encodeStateAsUpdate(merged), 'snapshot');
+  return { found, stateVector: Y.encodeStateVector(merged) };
+}
+
+/** Heeft ons document wijzigingen die nog niet in de snapshot zitten? */
+function isAheadOf(stateVector) {
+  const theirs = Y.decodeStateVector(stateVector);
+  for (const [client, clock] of Y.decodeStateVector(Y.encodeStateVector(doc))) {
+    if (clock > (theirs.get(client) || 0)) return true;
+  }
+  return false;
+}
+
+/** Maar één peer schrijft de back-up: de laagste pubkey onder de verbonden peers. */
+function isSnapshotWriter() {
+  return connectedPeers().every((pk) => pubkey < pk);
+}
+
+function markSnapshotDirty() {
+  snapshotDirty = true;
+  if (!snapshotTimer) snapshotTimer = setTimeout(publishSnapshot, SNAPSHOT_DELAY_MS);
+}
+
+async function publishSnapshot() {
+  snapshotTimer = null;
+  if (!snapshotDirty || snapshotBusy) return;
+  if (!isSnapshotWriter()) {
+    snapshotDirty = false; // een andere peer doet het
+    return;
+  }
+
+  snapshotBusy = true;
+  snapshotDirty = false;
+  try {
+    await fetchSnapshots(); // eerst samenvoegen met wat er al staat
+
+    const content = await room.sealSnapshot(keys.snapshotKey, Y.encodeStateAsUpdate(doc), `snapshot|${keys.snapshotTag}`);
+    if (content.length > SNAPSHOT_MAX_CHARS) {
+      if (!snapshotTooBigWarned) showToast('Document is te groot voor een back-up op Nostr; alleen lokaal opgeslagen.', 5000);
+      snapshotTooBigWarned = true;
+      return;
+    }
+
+    const event = finalizeEvent(
+      { kind: KIND_SNAPSHOT, created_at: nowS(), tags: [['d', keys.snapshotTag]], content },
+      snapshotSecretKey,
+    );
+    const ok = await publish(event);
+    console.log(`[Snapshot] ${content.length} tekens naar ${ok}/${NOSTR_RELAYS.length} relays`);
+    if (!ok) markSnapshotDirty(); // later opnieuw proberen
+  } catch (e) {
+    console.warn('[Snapshot] publiceren mislukt', e);
+    markSnapshotDirty();
+  } finally {
+    snapshotBusy = false;
+  }
+}
+
+// ----------------------------------------------------------------------------
+// Init
+// ----------------------------------------------------------------------------
+
+function waitForLocal(persistence) {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, 3000);
+    persistence.once('synced', () => {
+      clearTimeout(timer);
+      resolve();
+    });
+  });
+}
+
+/** Oude versies gebruikten `docs-p2p-<roomId>` als DB-naam: overzetten en verwijderen. */
+async function migrateLegacyDatabase() {
+  const legacyName = `docs-p2p-${roomId}`;
+  try {
+    const dbs = (await indexedDB.databases?.()) || [];
+    if (!dbs.some((db) => db.name === legacyName)) return;
+    const legacyDoc = new Y.Doc();
+    const legacy = new IndexeddbPersistence(legacyName, legacyDoc);
+    await waitForLocal(legacy);
+    Y.applyUpdate(doc, Y.encodeStateAsUpdate(legacyDoc), 'migration');
+    await legacy.clearData(); // verwijdert de oude database
+    legacyDoc.destroy();
+    console.log('[Local] oude database overgezet');
+  } catch (e) {
+    console.warn('[Local] migratie mislukt', e);
+  }
+}
+
+async function init() {
+  roomId = getRoomId();
+  keys = await room.deriveRoom(roomId);
+  shortId = keys.snapshotTag.slice(0, 8); // afgeleid, niet het geheim zelf
+  docIdEl.textContent = `#${shortId}`;
+
+  // Yjs + lokale opslag
+  doc = new Y.Doc();
+  yText = doc.getText('content');
+  // DB-naam is afgeleid, niet het geheim zelf: op GitHub Pages delen alle
+  // sites van één account dezelfde origin en dus dezelfde lijst databases.
+  const persistence = new IndexeddbPersistence(`docs-p2p-${keys.snapshotTag}`, doc);
+
+  yText.observe((_event, transaction) => {
+    if (transaction.origin !== 'local') renderFromYjs();
+  });
+
+  await waitForLocal(persistence);
+  await migrateLegacyDatabase();
+  renderFromYjs();
+  editorEl.contentEditable = 'true'; // pas bewerken als de lokale kopie geladen is
+  editorEl.focus();
+
+  doc.on('update', (update, origin) => {
+    broadcastUpdate(update, origin);
+    if (origin === 'local' || peers.has(origin)) markSnapshotDirty();
+  });
+
+  // Nostr
+  pool = new SimplePool();
+  secretKey = generateSecretKey();
+  pubkey = getPublicKey(secretKey);
+  snapshotSecretKey = keys.snapshotSecretKey;
+  snapshotPubkey = getPublicKey(snapshotSecretKey);
+  console.log(`[Nostr] sessie-identiteit ${short(pubkey)}`);
+
+  statusText.textContent = 'Zoekt peers...';
+  await refreshTopics();
+  await announcePresence('join');
+  presenceTimer = setInterval(() => announcePresence('here'), PRESENCE_INTERVAL_MS);
+
+  // Back-up ophalen (parallel met het zoeken naar peers)
+  try {
+    const before = yText.length;
+    const { found, stateVector } = await fetchSnapshots();
+    if (found && before === 0 && yText.length > 0) showToast('Document hersteld uit versleutelde back-up');
+    if (isAheadOf(stateVector)) markSnapshotDirty();
+  } catch (e) {
+    console.warn('[Snapshot] ophalen mislukt', e);
+  }
+  updateStatus();
+}
+
+// Bij weggaan: back-up proberen te versturen en peers laten weten dat we weg zijn.
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden' && snapshotDirty) {
+    clearTimeout(snapshotTimer);
+    publishSnapshot();
+  }
+});
+
+window.addEventListener('pagehide', () => {
+  clearInterval(presenceTimer);
+  announcePresence('leave').catch(() => {});
+  [...peers.keys()].forEach(closePeer);
+});
+
+init().catch((e) => {
+  console.error('[Init] mislukt', e);
+  statusText.textContent = 'Fout bij starten';
+});

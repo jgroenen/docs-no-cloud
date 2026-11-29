@@ -1,0 +1,7 @@
+# GitHub Pages (Jekyll): alleen de app publiceren, niet de build-bestanden.
+exclude:
+  - node_modules
+  - package.json
+  - package-lock.json
+  - build.mjs
+  - src

@@ -1,247 +1,99 @@
-# Docs P2P - Architecture Documentation
+# Docs P2P - Architecture
 
 ## Overview
-Docs P2P is een volledig gedecentraliseerde collaborative text editor die werkt zonder centrale servers. De applicatie gebruikt een hybride architectuur waarbij Nostr wordt gebruikt voor peer discovery en WebRTC voor directe P2P document synchronisatie.
-
-## Core Architecture
+Docs P2P is a collaborative text editor without accounts or a central server. Peers find each other via Nostr, sync live over WebRTC, and keep an encrypted backup of the document on Nostr relays. The whole site is static and hosted on GitHub Pages.
 
 ```
-┌─────────────────┐    Nostr Protocol     ┌─────────────────┐
-│     Client A    │◄──────discovery──────►│     Client B    │
-│                 │                       │                 │
-│  ┌───────────┐  │   WebRTC DataChannel  │  ┌───────────┐  │
-│  │    Yjs    │◄─┼──────direct P2P──────►├─►│    Yjs    │  │
-│  │   CRDT    │  │                       │  │   CRDT    │  │
-│  └───────────┘  │                       │  └───────────┘  │
-│                 │                       │                 │
-│  IndexedDB      │                       │  IndexedDB      │
-│  (local cache)  │                       │  (local cache)  │
-└─────────────────┘                       └─────────────────┘
+            Nostr relays (only see random tags + ciphertext)
+          ┌──────────────────────────────────────────────┐
+          │ presence (ephemeral)   signaling (ephemeral) │
+          │ snapshot (replaceable, encrypted Yjs state)  │
+          └───────▲──────────────────────────────▲───────┘
+                  │                              │
+┌─────────────────┴──┐   WebRTC DataChannel  ┌───┴────────────────┐
+│ Client A           │◄─────── Yjs ─────────►│ Client B           │
+│ Yjs + IndexedDB    │   (DTLS, end-to-end)  │ Yjs + IndexedDB    │
+└────────────────────┘                       └────────────────────┘
 ```
 
-## Technology Stack
+## Files
 
-### Frontend Technologies
-- **HTML5**: Single-page application structure
-- **CSS3**: Responsive design with CSS Grid/Flexbox
-- **Vanilla JavaScript (ES6+)**: No frameworks, modern JavaScript features
+| File | Purpose |
+|---|---|
+| `index.html` | Markup + Content-Security-Policy |
+| `styles.css` | Styles, self-hosted fonts |
+| `app.js` | Editor, Nostr, WebRTC, snapshots |
+| `room.js` | Key derivation and encryption (WebCrypto) |
+| `vendor.js` | **Generated.** Bundle of yjs, y-indexeddb, nostr-tools, DOMPurify |
+| `fonts/` | **Generated.** IBM Plex woff2 |
+| `src/vendor-entry.js`, `build.mjs`, `package.json` | Build for `vendor.js` (excluded from Jekyll via `_config.yml`) |
 
-### Collaboration Technologies
-- **Yjs v13.6.18**: Conflict-free collaborative editing via CRDT (Conflict-free Replicated Data Type)
-- **IndexedDB**: Local document persistence via y-indexeddb
-- **WebRTC**: Direct peer-to-peer data channels for real-time sync
-- **Nostr Protocol**: Decentralized peer discovery and WebRTC signaling
+Rebuild after changing dependencies: `npm install && npm run build`, then commit `vendor.js` and `fonts/`. GitHub Pages does not run a build step.
 
-### External Dependencies
-```javascript
-// CDN imports via ES modules
-import * as Y from 'https://cdn.jsdelivr.net/npm/yjs@13.6.18/+esm'
-import { IndexeddbPersistence } from 'https://cdn.jsdelivr.net/npm/y-indexeddb@9.0.12/+esm'
-import * as nostrTools from 'https://cdn.jsdelivr.net/npm/nostr-tools@2.7.2/+esm'
-```
+## The room secret
 
-## System Components
+The URL fragment (`#…`) is the only secret. Browsers never send it to the server. New rooms use 256 random bits (43 characters, base64url). Old 32-character hex links are still accepted. Shorter IDs are refused.
 
-### 1. Document Layer (Yjs CRDT)
-```javascript
-// Core document state
-let doc: Y.Doc              // Main Yjs document
-let yText: Y.Text          // Collaborative text content
-let localPersistence       // IndexedDB persistence provider
-```
+`room.js` derives independent values with HKDF-SHA256 (salt `docs-no-cloud/v1`):
 
-**Responsibilities:**
-- Conflict-free document state management
-- Local persistence to IndexedDB
-- Automatic sync with remote peers
-- Undo/redo operations
+| info | Used as | Public? |
+|---|---|---|
+| `topic/<hour>` | `t` tag for presence/signaling, rotates every hour | yes |
+| `signal-key` | AES-GCM key for presence + signaling | no |
+| `snapshot-key` | AES-GCM key for the backup | no |
+| `snapshot-tag` | `d` tag of the backup, IndexedDB name, displayed ID | yes |
+| `snapshot-nostr-sk` | shared Nostr signing key for the backup | no (its pubkey is public) |
 
-### 2. Network Layer
+None of the public values reveal the URL.
 
-#### A. Peer Discovery (Nostr)
-```javascript
-// Nostr configuration
-const NOSTR_RELAYS = [
-  'wss://relay.damus.io',
-  'wss://nos.lol', 
-  'wss://relay.nostr.band'
-]
-const KIND_PRESENCE = 30078    // "I'm here" announcements
-const KIND_WEBRTC_SIGNAL = 30079 // WebRTC signaling messages
-```
+Ciphertext format: `base64(version | iv(12) | AES-GCM ciphertext+tag)`. The AAD binds each message to its context (sender pubkey, recipient, tag), so a message cannot be replayed elsewhere.
 
-**Responsibilities:**
-- Announce presence to document rooms
-- Discover other peers editing the same document
-- Exchange WebRTC signaling data (offers, answers, ICE candidates)
-- **NOT used for document synchronization**
+## Nostr usage
 
-#### B. P2P Communication (WebRTC)
-```javascript
-// WebRTC configuration
-const ICE_SERVERS = [
-  { urls: 'stun:stun.l.google.com:19302' },
-  { urls: 'stun:stun1.l.google.com:19302' }
-]
-const peerConnections = new Map() // pubkey -> {connection, dataChannel, connected}
-```
+| Kind | Type | Tags | Content |
+|---|---|---|---|
+| 21078 presence | ephemeral | `t` = topic | `{type: join\|here\|leave}` encrypted, AAD `presence\|sender\|topic` |
+| 21079 signaling | ephemeral | `p` = recipient, `t` = topic | `{type: offer\|answer, sdp}` encrypted, AAD `signal\|sender\|recipient\|topic` |
+| 30078 snapshot | parameterized replaceable | `d` = snapshot-tag | gzip(Yjs state), encrypted |
 
-**Responsibilities:**
-- Direct peer-to-peer connections
-- Real-time Yjs update synchronization
-- Binary data channel communication
-- Connection state management
+- **Identities.** Each session uses a fresh, random keypair for presence and signaling. Snapshots are signed with the key derived from the room. All participants therefore publish as the same pubkey, and relays keep only the newest version.
+- **Subscriptions** cover the topics for the previous, current and next hour, to tolerate clock skew and the hourly switch.
+- **Relays:** nos.lol, relay.snort.social, nostr.mom, relay.nostr.net. Tested for ephemeral forwarding and 50 KB replaceable events. Keep the list in `app.js` in sync with `connect-src` in the CSP.
 
-### 3. UI Layer
+## Connection flow
 
-#### A. Editor Interface
-- **Rich text editing**: contenteditable with toolbar commands
-- **Live status**: Connection status and peer count
-- **Peer avatars**: Visual indication of connected collaborators
-- **Document ID**: Shareable document identifier in URL hash
+1. Load local state from IndexedDB, then enable the editor.
+2. Subscribe to presence and signaling, then announce `join` (and `here` every 30 s).
+3. On a valid presence event, the peer with the lower pubkey creates the offer. The higher peer answers a `join` with an immediate `here`.
+4. Signaling is non-trickle: the client waits for ICE gathering, then sends one full SDP per direction. The SDP holds the DTLS fingerprint and is authenticated with the room key, so a relay cannot man-in-the-middle the DataChannel.
+5. When the DataChannel opens, both sides send `Y.encodeStateAsUpdate(doc)`. After that, every update goes to every peer except the one it came from.
+6. On `failed`, `disconnected` or `closed`, the peer is dropped. The next presence event reconnects it.
 
-#### B. File Operations
-- **Open files**: HTML, Markdown, and text file import
-- **Save/Export**: Download as HTML or Markdown
-- **New documents**: Generate random document IDs
+## Snapshots (encrypted backup)
 
-## Data Flow
+- **Writer.** One peer writes the backup: the one with the lowest pubkey among the connected peers.
+- **When.** At most 20 s after a change, and immediately when the tab is hidden.
+- **Merge before publish.** The writer first fetches the current snapshot and merges it. Because the content is CRDT state, two snapshots published at the same time never lose data. Loading applies every version found.
+- **Size limit.** Snapshots larger than 60 000 characters are skipped, because relays commonly cap events at around 64 KB. Text compresses well: 70 KB of Yjs state became 452 characters.
+- **Persistence.** Relays guarantee nothing. The local copy (IndexedDB and Save) stays the primary storage.
 
-### 1. Document Initialization
-```
-1. Generate/extract document ID from URL hash
-2. Create Yjs document and text provider
-3. Set up IndexedDB persistence
-4. Initialize Nostr identity and connection pool
-5. Subscribe to document presence events
-6. Announce own presence to peers
-```
+## Editor
 
-### 2. Peer Discovery Flow
-```
-User A opens document → Announces presence via Nostr
-                     ↓
-User B receives presence → Initiates WebRTC connection
-                        ↓
-WebRTC signaling via Nostr → Direct P2P connection established
-                           ↓
-Yjs state synchronization → Documents in sync
-```
+- **Data model.** The editor is a `contenteditable` element whose HTML is stored in a `Y.Text`. Local edits go in as a minimal prefix/suffix diff, so concurrent edits in different places merge. A real structured binding (y-prosemirror / TipTap / BlockNote) would be the next step.
+- **Sanitizing.** All HTML passes DOMPurify with an allowlist of formatting tags and no attributes. This covers peer content, opened files and exports.
 
-### 3. Real-time Collaboration
-```
-User types in editor → syncEditorToYjs() → Yjs doc.update
-                                        ↓
-broadcastUpdate() → WebRTC data channel → Remote peers
-                                        ↓
-Remote Yjs update → syncYjsToEditor() → Update remote editor
-```
+## Security model
 
-### 4. Connection Management
-```javascript
-// Connection lifecycle
-initiatePeerConnection() → createPeerConnection() → setupDataChannel()
-                        ↓
-WebRTC offers/answers via Nostr → ICE candidates → Connected
-                                ↓
-peerConnections.set(pubkey, {connection, dataChannel, connected: true})
-```
+**Protected:**
+- The document content and the URL are hidden from relays and network observers.
+- Only holders of the link can discover peers, connect, or read and write the snapshot.
+- Script injection from peers or files is blocked twice: by DOMPurify, and by a CSP that allows only `script-src 'self'`.
+- No third-party code or fonts are loaded at runtime.
 
-## Security Model
-
-### Decentralized Identity
-- **Nostr keypairs**: Each client generates ephemeral cryptographic identity
-- **Public key**: Used as unique peer identifier
-- **Private key**: Signs Nostr events for presence and signaling
-
-### Communication Security
-- **WebRTC signaling**: Encrypted via Nostr NIP-04 (private messages)
-- **Document data**: Transmitted via encrypted WebRTC data channels
-- **No central authority**: No servers store user data or documents
-
-### Privacy Features
-- **Ephemeral identity**: New keypair per session
-- **Local-first**: Documents stored locally in browser
-- **P2P only**: No data transmitted through central servers
-
-## File Structure
-
-### Single-file Architecture
-```
-index.html (1301 lines)
-├── HTML structure (lines 1-505)
-│   ├── CSS styling (responsive, dark-mode ready)
-│   ├── Rich text editor interface  
-│   ├── Toolbar and controls
-│   └── Status indicators
-└── JavaScript module (lines 506-1301)
-    ├── Imports and configuration (506-565)
-    ├── Utilities (566-620)
-    ├── Yjs integration (621-720)
-    ├── File operations (721-877)
-    ├── Toolbar actions (878-984)
-    ├── Nostr integration (985-1049)
-    ├── WebRTC P2P (1050-1235)
-    └── Initialization (1236-1301)
-```
-
-## Key Functions by Category
-
-### Document Management
-- `syncEditorToYjs()` - Push editor changes to Yjs
-- `syncYjsToEditor()` - Apply Yjs changes to editor
-- `broadcastUpdate()` - Send updates to P2P peers
-
-### Network Operations
-- `announcePresence()` - Broadcast availability via Nostr
-- `initiatePeerConnection()` - Start WebRTC connection
-- `createPeerConnection()` - Set up RTCPeerConnection
-- `setupDataChannel()` - Configure data channel for Yjs
-
-### File Operations
-- `openFile()` / `handleFileOpen()` - Import documents
-- `downloadAsHtml()` / `downloadAsMarkdown()` - Export documents
-- `markdownToHtml()` - Format conversion
-
-### UI Management
-- `updateStatus()` - Connection status display
-- `showToast()` - User notifications
-- `execCommand()` - Rich text formatting
-
-## Configuration
-
-### Environment Variables
-None - all configuration is hardcoded for simplicity.
-
-### Nostr Relays
-Currently uses 3 public relays for redundancy:
-- relay.damus.io
-- nos.lol  
-- relay.nostr.band
-
-### WebRTC STUN Servers
-Uses Google's public STUN servers for NAT traversal.
-
-## Known Limitations
-
-1. **NAT Traversal**: Complex network setups may prevent direct P2P connections
-2. **Relay Dependency**: Requires at least one working Nostr relay for peer discovery
-3. **Browser Compatibility**: Modern browsers only (ES6+ modules, WebRTC support)
-4. **Scale Limits**: Performance may degrade with many simultaneous peers
-5. **No Conflict Resolution UI**: Yjs handles conflicts automatically but doesn't show merge details
-
-## Development Notes
-
-### Recent Cleanups (December 2025)
-- Removed duplicate functions from multiple architecture iterations
-- Consolidated WebRTC handling into single consistent implementation
-- Eliminated old WebSocket-based sync code
-- Simplified Nostr integration to discovery-only role
-
-### Code Quality
-- No external build tools - runs directly in browser
-- Modern JavaScript with async/await patterns
-- Consistent error handling and logging
-- Clean separation of concerns between layers
-
-This architecture enables a fully decentralized collaborative editing experience while maintaining simplicity and performance.
+**Not protected / known limits:**
+- **Anyone with the link has full read and write access.** Access cannot be revoked; the only way is to move to a new link.
+- **No forward secrecy.** If a link leaks, any snapshot still on a relay can be decrypted.
+- **Metadata stays visible.** Relays see room tags, timing, event sizes and session pubkeys. STUN servers (Google) and peers see IP addresses.
+- **Shared origin.** On `<user>.github.io`, all of that user's Pages sites share one origin and can read this app's IndexedDB. A custom domain avoids that. Database names are derived values, not the secret.
+- **No clickjacking protection.** `frame-ancestors` cannot be set through a `<meta>` CSP, and GitHub Pages does not allow custom headers.
+- **Size limits.** A single DataChannel message is capped by `sctp.maxMessageSize` (often 256 KB), and snapshots by the 60 000-character limit.
