@@ -125,8 +125,6 @@ body {
   background: var(--success);
 }
 
-}
-
 /* Main content */
 .main {
   flex: 1;
