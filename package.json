@@ -8,6 +8,7 @@
   "devDependencies": {
     "@fontsource/ibm-plex-mono": "5.3.0",
     "@fontsource/ibm-plex-sans": "5.3.0",
+    "@uvdsl/solid-oidc-client-browser": "0.2.3",
     "dompurify": "3.5.0",
     "esbuild": "0.28.2",
     "nostr-tools": "2.26.1",

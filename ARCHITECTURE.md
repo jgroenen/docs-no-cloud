@@ -24,7 +24,8 @@ Docs P2P is a collaborative text editor without accounts or a central server. Pe
 | `styles.css` | Styles, self-hosted fonts |
 | `app.js` | Editor, Nostr, WebRTC, snapshots |
 | `room.js` | Key derivation and encryption (WebCrypto) |
-| `vendor.js` | **Generated.** Bundle of yjs, y-indexeddb, nostr-tools, DOMPurify |
+| `pod.js` | Solid pod: login, encrypted files, merging the document list |
+| `vendor.js` | **Generated.** Bundle of yjs, y-indexeddb, nostr-tools, DOMPurify, solid-oidc-client-browser |
 | `fonts/` | **Generated.** IBM Plex woff2 |
 | `src/vendor-entry.js`, `build.mjs`, `package.json` | Build for `vendor.js` (excluded from Jekyll via `_config.yml`) |
 
@@ -41,7 +42,7 @@ The URL fragment (`#…`) is the only secret. Browsers never send it to the serv
 | `topic/<hour>` | `t` tag for presence/signaling, rotates every hour | yes |
 | `signal-key` | AES-GCM key for presence + signaling | no |
 | `snapshot-key` | AES-GCM key for the backup | no |
-| `snapshot-tag` | `d` tag of the backup, IndexedDB name, displayed ID | yes |
+| `snapshot-tag` | `d` tag of the backup, IndexedDB name, short ID in file names | yes |
 | `snapshot-nostr-sk` | shared Nostr signing key for the backup | no (its pubkey is public) |
 
 None of the public values reveal the URL.
@@ -70,6 +71,25 @@ Ciphertext format: `base64(version | iv(12) | AES-GCM ciphertext+tag)`. The AAD 
    Binary messages are Yjs updates. Text messages are JSON: `{type: 'cursor', offset}` is the caret as a text offset in the rendered editor, or `null` when the caret is not in the editor or the sender is in the Markdown view. `{type: 'profile', name}` is the display name, sent on open and on change. Names never go into the Yjs document (so not into the snapshot on Nostr). Each browser keeps its own name in localStorage. Clients ignore message types they do not know.
 6. On `failed`, `disconnected` or `closed`, the peer is dropped. The next presence event reconnects it.
 
+## My documents
+
+Every document opened in this browser is added to `docs-p2p-files` in localStorage: `[{id, title, titleAt, openedAt}]`. The title is `title` in the Yjs map `meta`, shared with everyone who has the link (and included in an encrypted snapshot). Without one, it is the first line of text. The `id` is the room secret, so anyone who can read this list can open every document in it. Once the document is in the list, the `#…` is removed from the address bar. The open document is kept per tab in sessionStorage (`docs-p2p-current`). If storage is unavailable, the `#…` stays. Without a `#…`, the app opens the tab's document, else the most recent one, else a new one. On `<user>.github.io` that includes the user's other Pages sites (see Shared origin below).
+
+## Solid pod (optional)
+
+**Your own avatar (top right) → Solid-pod koppelen** links a pod at solidcommunity.net, the only provider the CSP allows. The app stores two kinds of files under `/private/docs-p2p/`:
+
+| File | Content | Key |
+|---|---|---|
+| `index.txt` | the "My documents" list | PBKDF2-SHA256 (600 000 iterations) of a password the provider does not know |
+| `docs/<pod-file>.txt` | gzip(Yjs state) per document | `pod-key`, derived from the room secret |
+
+- **Login.** Solid-OIDC with PKCE and DPoP. The redirect URL never contains a `#…`; the open document is remembered in sessionStorage. The refresh token and the non-extractable keys are kept in IndexedDB, so a reload needs no new login and no password.
+- **Sync.** Automatic: on load, 10 s after a change, when the tab is hidden and before switching documents. Always read, merge, and write only if something is new. Writes use `If-Match`/`If-None-Match`, so two devices never overwrite each other; on a conflict the client reads and merges again.
+- **Removed documents.** The list keeps `sha256(id)` with a timestamp, so a removed document does not come back from another device. Opening it again restores it. The encrypted document file stays in the pod.
+- **What the provider sees.** The number, size and times of the files, and the IP address. Not the contents, titles or links.
+- **Only the owner** reads and writes the pod. Others still get the document from peers or Nostr.
+
 ## Snapshots (explicit save to Nostr)
 
 Nothing is stored on Nostr automatically. A snapshot exists only after someone chooses **Opslaan → Op Nostr**.
@@ -96,6 +116,6 @@ Nothing is stored on Nostr automatically. A snapshot exists only after someone c
 - **Anyone with the link has full read and write access.** Access cannot be revoked; the only way is to move to a new link.
 - **No forward secrecy.** If a link leaks, any snapshot still on a relay can be decrypted. That only applies to documents someone explicitly saved to Nostr.
 - **Metadata stays visible.** Relays see room tags, timing, event sizes and session pubkeys. STUN servers (Google) and peers see IP addresses.
-- **Shared origin.** On `<user>.github.io`, all of that user's Pages sites share one origin and can read this app's IndexedDB. A custom domain avoids that. Database names are derived values, not the secret.
+- **Shared origin.** On `<user>.github.io`, all of that user's Pages sites share one origin and can read this app's IndexedDB. A custom domain avoids that. Database names are derived values, but the "My documents" list and the content do hold secrets. Such a site can also use a linked pod's login.
 - **No clickjacking protection.** `frame-ancestors` cannot be set through a `<meta>` CSP, and GitHub Pages does not allow custom headers.
 - **Size limits.** A single DataChannel message is capped by `sctp.maxMessageSize` (often 256 KB), and snapshots by the 60 000-character limit.

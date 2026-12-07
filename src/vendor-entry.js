@@ -5,3 +5,4 @@ export { IndexeddbPersistence } from 'y-indexeddb';
 export { SimplePool } from 'nostr-tools/pool';
 export { finalizeEvent, generateSecretKey, getPublicKey } from 'nostr-tools/pure';
 export { default as DOMPurify } from 'dompurify';
+export { SessionCore as SolidSession } from '@uvdsl/solid-oidc-client-browser/core';

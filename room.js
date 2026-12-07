@@ -12,6 +12,7 @@
 //   snapshot-tag       -> publieke 'd'-tag van de back-up
 //   snapshot-nostr-sk  -> gedeelde Nostr-signing-key voor de back-up
 //                         (zodat relays alleen de nieuwste versie bewaren)
+//   pod-key, pod-file  -> AES-GCM-key en bestandsnaam van de kopie in een Solid-pod
 // ============================================================================
 
 const enc = new TextEncoder();
@@ -55,6 +56,8 @@ export async function deriveRoom(roomId) {
     snapshotKey: await aesKey('snapshot-key'),
     snapshotTag: toHex(await bits('snapshot-tag')),
     snapshotSecretKey: await bits('snapshot-nostr-sk'),
+    podKey: await aesKey('pod-key'),
+    podFile: toHex(await bits('pod-file')), // los van snapshot-tag: niet te koppelen aan Nostr
     async topicFor(epoch) {
       if (!topicCache.has(epoch)) topicCache.set(epoch, toHex(await bits(`topic/${epoch}`)));
       return topicCache.get(epoch);
@@ -102,6 +105,10 @@ export async function openSnapshot(key, sealed, aad) {
 }
 
 // --- Helpers -----------------------------------------------------------------
+
+export async function sha256Hex(text) {
+  return toHex(new Uint8Array(await crypto.subtle.digest('SHA-256', enc.encode(text))));
+}
 
 async function gzip(bytes) {
   const stream = new Blob([bytes]).stream().pipeThrough(new CompressionStream('gzip'));

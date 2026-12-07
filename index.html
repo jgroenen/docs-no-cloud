@@ -7,9 +7,9 @@
     Strikte CSP: alleen eigen scripts/styles/fonts, en alleen websockets naar de
     Nostr-relays. Ingevoegde HTML (van peers of uit bestanden) kan daardoor geen
     script uitvoeren, ook niet als de sanitizer iets zou missen.
-    Houd connect-src gelijk aan NOSTR_RELAYS in app.js.
+    Houd connect-src gelijk aan NOSTR_RELAYS in app.js en de aanbieder in pod.js.
   -->
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self'; connect-src wss://nos.lol wss://relay.snort.social wss://nostr.mom wss://relay.nostr.net; base-uri 'none'; form-action 'none'; object-src 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self'; connect-src https://solidcommunity.net https://*.solidcommunity.net wss://nos.lol wss://relay.snort.social wss://nostr.mom wss://relay.nostr.net; base-uri 'none'; form-action 'none'; object-src 'none'">
   <meta name="referrer" content="no-referrer">
   <title>Docs P2P - Collaborative Editor</title>
   <link rel="stylesheet" href="styles.css">
@@ -28,20 +28,19 @@
       Docs P2P
     </div>
 
-    <div class="doc-info">
-      <span class="doc-id" id="docId">#loading...</span>
-      <button class="btn btn-primary" id="shareBtn">
-        Link delen
-      </button>
-      <button class="btn btn-secondary" id="openBtn">
-        Openen
-      </button>
-      <button class="btn btn-secondary" id="downloadBtn">
-        Opslaan
-      </button>
-      <button class="btn btn-secondary" id="newDocBtn">
-        Nieuw document
-      </button>
+    <div class="title-row">
+      <input class="doc-title" id="docTitle" type="text" maxlength="60" aria-label="Titel van het document" title="Titel van het document" placeholder="Laden..." autocomplete="off" disabled>
+      <div class="doc-info">
+        <button class="btn btn-secondary" id="filesBtn">
+          Mijn documenten ▾
+        </button>
+        <button class="btn btn-secondary" id="openBtn">
+          Openen
+        </button>
+        <button class="btn btn-secondary" id="downloadBtn">
+          Opslaan ▾
+        </button>
+      </div>
     </div>
 
     <div class="status">
@@ -130,6 +129,18 @@
     <strong>Let op: dit is een experiment, geen veilige omgeving. Deel hier niets gevoeligs.</strong>
     Iedereen met de link kan het document lezen en bewerken. Kies je bij Opslaan voor Nostr, dan komt er een versleutelde kopie op openbare relays.
   </footer>
+
+  <dialog class="dialog" id="podDialog" aria-labelledby="podDialogTitle">
+    <h2 id="podDialogTitle"></h2>
+    <p id="podDialogText"></p>
+    <input type="password" id="podPassword" aria-label="Wachtwoord" placeholder="Wachtwoord">
+    <input type="password" id="podPassword2" aria-label="Wachtwoord herhalen" placeholder="Wachtwoord herhalen" autocomplete="new-password">
+    <p class="dialog-error" id="podDialogError" role="alert"></p>
+    <div class="dialog-buttons">
+      <button class="btn btn-secondary" id="podDialogCancel" type="button">Annuleren</button>
+      <button class="btn btn-primary" id="podDialogOk" type="button">Doorgaan</button>
+    </div>
+  </dialog>
 
   <div class="toast" id="toast"></div>
 </body>

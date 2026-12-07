@@ -13,6 +13,10 @@
 
 import { Y, IndexeddbPersistence, SimplePool, finalizeEvent, generateSecretKey, getPublicKey, DOMPurify } from './vendor.js';
 import * as room from './room.js';
+import * as pod from './pod.js';
+
+// Terug van inloggen bij de pod? Moet vóór alles wat de URL aanpast.
+const podRedirect = pod.handleRedirect();
 
 // ----------------------------------------------------------------------------
 // Configuratie
@@ -57,6 +61,7 @@ let shortId; // weergave-ID (afgeleid, niet het geheim zelf)
 
 let doc;
 let yText;
+let yMeta; // Y.Map met documentgegevens: { title }
 
 let pool;
 let secretKey; // tijdelijke sessie-identiteit
@@ -82,14 +87,13 @@ const editorEl = document.getElementById('editor');
 const markdownEl = document.getElementById('markdownEditor');
 const viewToggle = document.getElementById('viewToggle');
 const cursorsEl = document.getElementById('remoteCursors');
-const docIdEl = document.getElementById('docId');
+const docTitleEl = document.getElementById('docTitle');
 const statusDot = document.getElementById('statusDot');
 const statusText = document.getElementById('statusText');
 const peersAvatars = document.getElementById('peersAvatars');
-const shareBtn = document.getElementById('shareBtn');
 const openBtn = document.getElementById('openBtn');
 const downloadBtn = document.getElementById('downloadBtn');
-const newDocBtn = document.getElementById('newDocBtn');
+const filesBtn = document.getElementById('filesBtn');
 const toastEl = document.getElementById('toast');
 
 // ----------------------------------------------------------------------------
@@ -101,9 +105,49 @@ const short = (pk) => pk.slice(0, 8);
 const sanitize = (html) => DOMPurify.sanitize(html, SANITIZE_CONFIG);
 const tagValue = (event, name) => event.tags.find((t) => t[0] === name)?.[1];
 
+// Het document dat in dit tabblad open is. De # wordt na het laden uit de
+// adresbalk gehaald, dus dit (en "Mijn documenten") onthoudt wat er open was.
+const CURRENT_STORAGE_KEY = 'docs-p2p-current';
+
+function setCurrentId(id) {
+  try {
+    sessionStorage.setItem(CURRENT_STORAGE_KEY, id);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function getCurrentId() {
+  try {
+    return sessionStorage.getItem(CURRENT_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function removeHash() {
+  history.replaceState(null, '', window.location.pathname + window.location.search);
+}
+
+async function switchTo(id) {
+  await flushPod();
+  if (!setCurrentId(id)) {
+    window.location.hash = id; // geen opslag: dan toch via de # (hashchange -> reload)
+    return;
+  }
+  removeHash();
+  window.location.reload();
+}
+
+/** Uit de link (#), anders wat in dit tabblad open was, anders het laatst geopende, anders nieuw. */
 function getRoomId() {
   const id = window.location.hash.slice(1);
   if (room.isValidRoomId(id)) return id;
+  if (!id) {
+    const known = [getCurrentId(), loadFiles()[0]?.id].find((k) => room.isValidRoomId(k));
+    if (known) return known;
+  }
   const fresh = room.newRoomId();
   history.replaceState(null, '', `#${fresh}`);
   if (id) setTimeout(() => showToast('Deze link was te kort om veilig te zijn: er is een nieuw document gemaakt.', 6000), 0);
@@ -214,8 +258,11 @@ function makeAvatar(pk, isSelf) {
   const name = nameOf(pk);
   if (isSelf) {
     avatar.type = 'button';
-    avatar.title = name ? `Jij (${name}). Klik om je naam te wijzigen.` : 'Jij. Klik om je naam in te stellen.';
-    avatar.addEventListener('click', editMyName);
+    avatar.title = name ? `Jij (${name}): naam en pod` : 'Jij: naam en pod';
+    avatar.setAttribute('aria-haspopup', 'menu');
+    avatar.addEventListener('click', () =>
+      showMenu(avatar, [[name ? '✎ Naam wijzigen' : '✎ Naam instellen', editMyName], ...podMenuItems()]),
+    );
   } else {
     avatar.title = name || `Peer ${pk.slice(0, 2).toUpperCase()}`;
   }
@@ -786,6 +833,414 @@ function downloadAsMarkdown() {
   showToast('Document gedownload als Markdown!');
 }
 
+// ----------------------------------------------------------------------------
+// Mijn documenten
+//
+// Lijst in localStorage van de documenten die in deze browser geopend zijn:
+// [{ id, title, titleAt, openedAt }], nieuwste eerst. `id` is het #-deel van de link en
+// dus het geheim: wie deze lijst kan lezen, kan al die documenten openen.
+// ----------------------------------------------------------------------------
+
+const FILES_STORAGE_KEY = 'docs-p2p-files';
+// Verwijderd uit de lijst: { sha256(id): tijdstip }. Een hash, zodat het geheim
+// zelf echt weg is, maar het document niet via de pod terugkomt.
+const REMOVED_STORAGE_KEY = 'docs-p2p-removed';
+const TITLE_MAX_LENGTH = 60;
+let titleTimer = null;
+let titleCommitTimer = null;
+
+function loadFiles() {
+  try {
+    return pod.normalizeFiles(JSON.parse(localStorage.getItem(FILES_STORAGE_KEY) || '[]'));
+  } catch {
+    return [];
+  }
+}
+
+function loadRemoved() {
+  try {
+    return pod.normalizeRemoved(JSON.parse(localStorage.getItem(REMOVED_STORAGE_KEY) || '{}'));
+  } catch {
+    return {};
+  }
+}
+
+function saveRemoved(removed) {
+  try {
+    localStorage.setItem(REMOVED_STORAGE_KEY, JSON.stringify(removed));
+  } catch {
+    /* zie saveFiles */
+  }
+}
+
+function saveFiles(list) {
+  try {
+    localStorage.setItem(FILES_STORAGE_KEY, JSON.stringify(list));
+    return true;
+  } catch {
+    return false; // privévenster e.d.: dan geen lijst
+  }
+}
+
+function cleanTitle(s) {
+  if (typeof s !== 'string') return '';
+  return [...s.replace(/[\u0000-\u001f\u007f]/g, '').trim()].slice(0, TITLE_MAX_LENGTH).join('');
+}
+
+/** De zelf ingevulde titel. Staat in het Yjs-document, dus gedeeld met iedereen met de link. */
+function customTitle() {
+  return cleanTitle(yMeta.get('title'));
+}
+
+function documentTitle() {
+  return customTitle() || autoTitle();
+}
+
+function commitTitle() {
+  clearTimeout(titleCommitTimer);
+  const title = cleanTitle(docTitleEl.value);
+  if (title === customTitle()) return;
+  doc.transact(() => {
+    if (title) yMeta.set('title', title);
+    else yMeta.delete('title');
+  }, 'local');
+}
+
+/** Titelveld bijwerken, maar niet terwijl iemand erin typt. */
+function renderTitle() {
+  docTitleEl.placeholder = autoTitle();
+  if (document.activeElement !== docTitleEl) docTitleEl.value = customTitle();
+}
+
+/** Zonder eigen titel: de eerste regel met tekst. */
+function autoTitle() {
+  const first = htmlToMarkdown(yText.toString())
+    .split('\n')
+    .map((line) => line.replace(/^(#{1,3}|>|-|\d+\.|```)(\s+|$)/, '').replace(/[*`]/g, '').trim())
+    .find(Boolean);
+  return first ? [...first].slice(0, TITLE_MAX_LENGTH).join('') : `Naamloos (${shortId})`;
+}
+
+function rememberFile() {
+  const list = loadFiles();
+  const known = list.find((f) => f.id === roomId);
+  const now = Date.now();
+  const hasContent = !isEmptyDocument();
+  const title = hasContent || !known ? documentTitle() : known.title;
+  // Een nog leeg document mag de echte titel uit de pod niet overschrijven: titleAt 0.
+  const titleAt = known?.title === title ? known.titleAt : hasContent ? now : 0;
+  const ok = saveFiles([{ id: roomId, title, titleAt, openedAt: now }, ...list.filter((f) => f.id !== roomId)]);
+  schedulePodSync();
+  return ok;
+}
+
+function isEmptyDocument() {
+  return yText.length === 0 && !customTitle();
+}
+
+/** Na een wijziging de titel bijwerken. Een verwijderd document komt hierdoor niet terug. */
+function scheduleTitleUpdate() {
+  clearTimeout(titleTimer);
+  titleTimer = setTimeout(() => {
+    renderTitle();
+    const list = loadFiles();
+    const file = list.find((f) => f.id === roomId);
+    if (!file) return;
+    const title = documentTitle();
+    if (file.title === title) return;
+    file.title = title;
+    file.titleAt = isEmptyDocument() ? 0 : Date.now();
+    saveFiles(list);
+    schedulePodSync();
+  }, 500);
+}
+
+function showFilesMenu() {
+  const files = loadFiles();
+  const items = files.map((f) => [
+    f.title || 'Naamloos',
+    () => {
+      if (f.id !== roomId) switchTo(f.id);
+    },
+    { current: f.id === roomId, onShare: () => copyLink(f.id), onRemove: () => forgetFile(f) },
+  ]);
+  if (!files.some((f) => f.id === roomId)) items.push(['Dit document aan de lijst toevoegen', rememberFile]);
+  items.push(['+ Nieuw document', newDocument]);
+  showMenu(filesBtn, items);
+}
+
+function newDocument() {
+  switchTo(room.newRoomId());
+}
+
+async function forgetFile(file) {
+  if (!window.confirm(`"${file.title || 'Naamloos'}" uit "Mijn documenten" verwijderen?\n\nHet document zelf blijft bestaan, maar zonder de link kun je het niet meer terugvinden. Kopieer die zo nodig eerst met 🔗.`)) return;
+  const hash = await room.sha256Hex(file.id);
+  saveRemoved({ ...loadRemoved(), [hash]: Date.now() });
+  saveFiles(loadFiles().filter((f) => f.id !== file.id));
+  schedulePodSync();
+  showFilesMenu(); // lijst opnieuw tonen
+}
+
+// ----------------------------------------------------------------------------
+// Solid-pod (zie pod.js)
+//
+// Eenmaal gekoppeld synchroniseren we "Mijn documenten" en de documenten zelf
+// automatisch. Altijd: lezen, samenvoegen, en alleen schrijven als er iets
+// nieuws is. Documenten zijn Yjs-states, dus samenvoegen gaat zonder verlies.
+// ----------------------------------------------------------------------------
+
+const POD_SYNC_DELAY_MS = 10_000;
+const POD_RETRY_DELAY_MS = 60_000;
+const POD_FLUSH_WAIT_MS = 3_000;
+
+/** off | busy | login (opnieuw inloggen) | locked (wachtwoord nodig) | ready */
+let podState = pod.isLinked() || podRedirect ? 'busy' : 'off';
+let podTimer = null;
+let podSyncing = null;
+let podErrorShown = false;
+
+function podMenuItems() {
+  const unlink = ['☁ Pod ontkoppelen', unlinkPod];
+  switch (podState) {
+    case 'busy':
+      return [['☁ Pod: bezig met verbinden...', () => {}], unlink];
+    case 'login':
+      return [['☁ Opnieuw inloggen bij pod', loginToPod], unlink];
+    case 'locked':
+      return [['☁ Pod ontgrendelen', () => unlockPod(true)], unlink];
+    case 'ready':
+      return [['☁ Pod gekoppeld ✓ (nu synchroniseren)', () => syncAllToPod()], unlink];
+    default:
+      return [['☁ Solid-pod koppelen', loginToPod]];
+  }
+}
+
+async function loginToPod() {
+  showToast('Naar solidcommunity.net...', 10_000);
+  try {
+    await pod.login();
+  } catch (e) {
+    console.warn('[Pod] inloggen mislukt', e);
+    showToast('Kan de pod-aanbieder niet bereiken', 4000);
+  }
+}
+
+async function unlinkPod() {
+  if (!window.confirm('De pod op dit apparaat ontkoppelen?\n\nDe versleutelde bestanden in je pod en de documenten op dit apparaat blijven staan.')) return;
+  podState = 'off';
+  clearTimeout(podTimer);
+  podTimer = null;
+  await pod.unlink();
+  showToast('Pod ontkoppeld');
+}
+
+async function startPod() {
+  if (podState === 'off') return;
+  try {
+    await pod.start(podRedirect);
+  } catch (e) {
+    console.warn('[Pod] verbinden mislukt', e);
+    if (podState === 'off') return; // intussen ontkoppeld
+    podState = pod.isLinked() ? 'login' : 'off';
+    if (podRedirect) showToast('Koppelen met je pod is niet gelukt', 4000);
+    return;
+  }
+  await unlockPod(Boolean(podRedirect));
+}
+
+/** `ask`: alleen na een actie van de gebruiker om het wachtwoord vragen. */
+async function unlockPod(ask) {
+  if (podState === 'off') return;
+  podState = 'busy';
+  let unlocked = false;
+  try {
+    unlocked = await pod.unlock(ask ? askPodPassword : null);
+  } catch (e) {
+    console.warn('[Pod] ontgrendelen mislukt', e);
+    if (podState === 'off') return;
+    podState = e instanceof pod.LoginError ? 'login' : 'locked';
+    showToast('Kan je pod niet lezen', 4000);
+    return;
+  }
+  if (podState === 'off') return;
+  podState = unlocked ? 'ready' : 'locked';
+  if (!unlocked) return;
+  if (ask) await syncAllToPod();
+  else await syncPod();
+}
+
+function askPodPassword({ isNew, error = '' }) {
+  const el = (id) => document.getElementById(id);
+  const dialog = el('podDialog');
+  const first = el('podPassword');
+  const second = el('podPassword2');
+  const errorEl = el('podDialogError');
+
+  el('podDialogTitle').textContent = isNew ? 'Kies een wachtwoord voor je pod' : 'Wachtwoord van je pod-documenten';
+  el('podDialogText').textContent = isNew
+    ? 'Hiermee versleutelen we "Mijn documenten", zodat je pod-aanbieder niet kan meelezen. Kies een ander wachtwoord dan dat van je pod. Kwijt is kwijt: wij kunnen het niet herstellen.'
+    : 'Het wachtwoord dat je koos toen je de pod voor het eerst aan Docs P2P koppelde. Niet het wachtwoord van je pod zelf.';
+  first.autocomplete = isNew ? 'new-password' : 'current-password';
+  first.value = second.value = '';
+  second.hidden = !isNew;
+  errorEl.textContent = error;
+
+  return new Promise((resolve) => {
+    let result = null;
+    const events = new AbortController();
+    const on = (target, type, fn) => target.addEventListener(type, fn, { signal: events.signal });
+    const submit = () => {
+      if (isNew && first.value.length < 12) errorEl.textContent = 'Gebruik minstens 12 tekens.';
+      else if (isNew && first.value !== second.value) errorEl.textContent = 'De wachtwoorden zijn niet gelijk.';
+      else if (first.value) {
+        result = first.value;
+        dialog.close();
+      }
+    };
+    on(el('podDialogOk'), 'click', submit);
+    on(el('podDialogCancel'), 'click', () => dialog.close());
+    on(dialog, 'keydown', (e) => {
+      if (e.key === 'Enter' && e.target.tagName === 'INPUT') {
+        e.preventDefault();
+        submit();
+      }
+    });
+    on(dialog, 'close', () => {
+      events.abort();
+      first.value = second.value = '';
+      resolve(result); // Escape of Annuleren: null
+    });
+    dialog.showModal();
+    first.focus();
+  });
+}
+
+function schedulePodSync(delay = POD_SYNC_DELAY_MS) {
+  if (podState !== 'ready' || podTimer) return;
+  podTimer = setTimeout(syncPod, delay);
+}
+
+/** Lijst en huidig document. Een aanroep tijdens een lopende sync komt erachteraan. */
+function syncPod() {
+  clearTimeout(podTimer);
+  podTimer = null;
+  const run = (podSyncing || Promise.resolve()).then(async () => {
+    if (podState !== 'ready') return false;
+    try {
+      await syncIndexWithPod();
+      if (loadFiles().some((f) => f.id === roomId)) await syncDocWithPod(doc, keys);
+      podErrorShown = false;
+      return true;
+    } catch (e) {
+      handlePodError(e);
+      return false;
+    }
+  });
+  podSyncing = run;
+  run.then(() => {
+    if (podSyncing === run) podSyncing = null;
+  });
+  return run;
+}
+
+function handlePodError(e) {
+  console.warn('[Pod] synchroniseren mislukt', e);
+  if (podState !== 'ready') return;
+  if (!podErrorShown) showToast('Synchroniseren met je pod is niet gelukt. Je wijzigingen staan wel op dit apparaat.', 5000);
+  podErrorShown = true;
+  if (e instanceof pod.LoginError) podState = 'login';
+  else schedulePodSync(POD_RETRY_DELAY_MS);
+}
+
+/** Vóór het herladen: nog niet verstuurde wijzigingen naar de pod, maar niet te lang wachten. */
+async function flushPod() {
+  if (!podTimer && !podSyncing) return;
+  const work = podTimer ? syncPod() : podSyncing;
+  await Promise.race([work, new Promise((resolve) => setTimeout(resolve, POD_FLUSH_WAIT_MS))]);
+}
+
+const fileHashes = new Map();
+
+async function syncIndexWithPod() {
+  await pod.withLock('docs-p2p-pod-index', () =>
+    pod.retryOnConflict(async () => {
+      const { value, file } = await pod.readIndex();
+      const remote = { files: pod.normalizeFiles(value?.files), removed: pod.normalizeRemoved(value?.removed) };
+      for (const { id } of [...loadFiles(), ...remote.files]) {
+        if (!fileHashes.has(id)) fileHashes.set(id, await room.sha256Hex(id));
+      }
+
+      // Vanaf hier geen await tot de lijst is opgeslagen: anders raakt een wijziging kwijt.
+      const local = { files: loadFiles(), removed: loadRemoved() };
+      const merged = pod.mergeIndex(local, remote, (id) => fileHashes.get(id));
+      saveFiles(merged.files);
+      saveRemoved(merged.removed);
+
+      // Een leeg nieuw document hoeft niet naar de pod.
+      const inPod = new Set(remote.files.map((f) => f.id));
+      const next = {
+        files: merged.files.filter((f) => f.id !== roomId || inPod.has(f.id) || !isEmptyDocument()),
+        removed: merged.removed,
+      };
+      if (file && JSON.stringify(next) === JSON.stringify(remote)) return;
+      await pod.writeIndex(next, file);
+    }),
+  );
+}
+
+async function syncDocWithPod(target, k) {
+  const path = `docs/${k.podFile}.txt`;
+  const aad = `pod-doc|${k.podFile}`;
+  await pod.withLock(`docs-p2p-pod-${k.podFile}`, () =>
+    pod.retryOnConflict(async () => {
+      const current = await pod.get(path);
+      if (current) {
+        const update = await room.openSnapshot(k.podKey, current.text, aad);
+        const remote = new Y.Doc();
+        Y.applyUpdate(remote, update);
+        Y.applyUpdate(target, update, 'pod');
+        const same = Y.equalSnapshots(Y.snapshot(remote), Y.snapshot(target));
+        remote.destroy();
+        if (same) return;
+      } else if (Y.decodeStateVector(Y.encodeStateVector(target)).size === 0) {
+        return; // nog helemaal leeg
+      }
+      await pod.put(path, await room.sealSnapshot(k.podKey, Y.encodeStateAsUpdate(target), aad), current);
+    }),
+  );
+}
+
+/** Na het koppelen: ook alle andere documenten uit de lijst. */
+async function syncAllToPod() {
+  showToast('Synchroniseren met je pod...', 30_000);
+  if (!(await syncPod())) return;
+  try {
+    for (const file of loadFiles()) {
+      if (file.id === roomId) continue;
+      if (podState !== 'ready') return;
+      const k = await room.deriveRoom(file.id);
+      const other = new Y.Doc();
+      const persistence = new IndexeddbPersistence(`docs-p2p-${k.snapshotTag}`, other);
+      try {
+        await waitForLocal(persistence);
+        await syncDocWithPod(other, k);
+      } finally {
+        await persistence.destroy();
+        other.destroy();
+      }
+    }
+    showToast('Alles staat versleuteld in je pod');
+  } catch (e) {
+    handlePodError(e);
+  }
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden' && podTimer) syncPod();
+});
+
+/** items: [label, actie, opties?]. Opties: current (markeren), onShare en onRemove (icoontjes erachter). */
 function showMenu(anchor, items) {
   document.querySelector('.menu')?.remove();
   const rect = anchor.getBoundingClientRect();
@@ -802,7 +1257,7 @@ function showMenu(anchor, items) {
     if (!menu.contains(e.target)) close();
   };
 
-  for (const [label, action] of items) {
+  for (const [label, action, { current, onShare, onRemove } = {}] of items) {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.textContent = label;
@@ -810,10 +1265,38 @@ function showMenu(anchor, items) {
       action();
       close();
     });
-    menu.appendChild(btn);
+    btn.title = label;
+    if (current) btn.setAttribute('aria-current', 'true');
+    if (!onShare && !onRemove) {
+      menu.appendChild(btn);
+      continue;
+    }
+
+    const row = document.createElement('div');
+    row.className = current ? 'menu-row current' : 'menu-row';
+    const addIcon = (icon, className, title, onClick) => {
+      const iconBtn = document.createElement('button');
+      iconBtn.type = 'button';
+      iconBtn.className = `menu-icon ${className}`;
+      iconBtn.textContent = icon;
+      iconBtn.title = title;
+      iconBtn.setAttribute('aria-label', title);
+      iconBtn.addEventListener('click', onClick);
+      row.appendChild(iconBtn);
+    };
+    row.appendChild(btn);
+    if (onShare) addIcon('🔗', 'menu-share', `Link delen: ${label}`, onShare); // menu blijft open
+    if (onRemove) {
+      addIcon('✕', 'menu-remove', `Verwijderen: ${label}`, () => {
+        close();
+        onRemove();
+      });
+    }
+    menu.appendChild(row);
   }
 
   document.body.appendChild(menu);
+  menu.style.left = `${Math.max(8, Math.min(rect.left, window.innerWidth - menu.offsetWidth - 8))}px`;
   setTimeout(() => document.addEventListener('click', onOutside), 0);
 }
 
@@ -844,15 +1327,28 @@ document.querySelectorAll('.toolbar-btn').forEach((btn) => {
   btn.addEventListener('click', () => TOOLBAR_ACTIONS[btn.dataset.action]?.());
 });
 
-shareBtn.addEventListener('click', async () => {
+async function copyLink(id) {
   try {
-    await navigator.clipboard.writeText(window.location.href);
+    await navigator.clipboard.writeText(`${window.location.href.split('#')[0]}#${id}`);
     showToast('Link gekopieerd! Iedereen met deze link kan het document lezen en bewerken.', 4000);
   } catch {
     showToast('Kon link niet kopiëren');
   }
+}
+
+docTitleEl.addEventListener('input', () => {
+  clearTimeout(titleCommitTimer);
+  titleCommitTimer = setTimeout(commitTitle, 400);
+});
+docTitleEl.addEventListener('blur', () => {
+  commitTitle();
+  renderTitle();
+});
+docTitleEl.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') docTitleEl.blur();
 });
 
+filesBtn.addEventListener('click', showFilesMenu);
 openBtn.addEventListener('click', openFile);
 downloadBtn.addEventListener('click', () =>
   showMenu(downloadBtn, [
@@ -861,10 +1357,6 @@ downloadBtn.addEventListener('click', () =>
     ['🔐 Op Nostr (versleuteld)', saveToNostr],
   ]),
 );
-
-newDocBtn.addEventListener('click', () => {
-  window.location.hash = room.newRoomId(); // hashchange -> reload
-});
 
 editorEl.addEventListener('input', () => {
   syncEditorToYjs();
@@ -1277,19 +1769,22 @@ async function migrateLegacyDatabase() {
 }
 
 async function init() {
+  filesBtn.disabled = true; // tot het document geladen is
   roomId = getRoomId();
   keys = await room.deriveRoom(roomId);
   shortId = keys.snapshotTag.slice(0, 8); // afgeleid, niet het geheim zelf
-  docIdEl.textContent = `#${shortId}`;
 
   // Yjs + lokale opslag
   doc = new Y.Doc();
   yText = doc.getText('content');
+  yMeta = doc.getMap('meta');
+  yMeta.observe(scheduleTitleUpdate);
   // DB-naam is afgeleid, niet het geheim zelf: op GitHub Pages delen alle
   // sites van één account dezelfde origin en dus dezelfde lijst databases.
   const persistence = new IndexeddbPersistence(`docs-p2p-${keys.snapshotTag}`, doc);
 
   yText.observe((_event, transaction) => {
+    scheduleTitleUpdate();
     if (transaction.origin === 'local') return;
     renderFromYjs(transaction.origin); // bij een peer: diens pubkey
     if (markdownMode) renderMarkdownView();
@@ -1300,9 +1795,18 @@ async function init() {
   renderFromYjs();
   editorEl.contentEditable = 'true'; // pas bewerken als de lokale kopie geladen is
   viewToggle.disabled = false;
+  // De # pas weghalen als het document echt onthouden is, anders raakt de link kwijt.
+  if (rememberFile() && setCurrentId(roomId)) removeHash();
+  renderTitle();
+  docTitleEl.disabled = false;
+  filesBtn.disabled = false;
   editorEl.focus();
 
   doc.on('update', broadcastUpdate);
+  doc.on('update', (_update, origin) => {
+    if (origin !== 'pod') schedulePodSync();
+  });
+  startPod().catch((e) => console.warn('[Pod]', e));
 
   // Nostr
   pool = new SimplePool();
